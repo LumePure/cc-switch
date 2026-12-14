@@ -1,8 +1,12 @@
 packages: []
 
 onlyBuiltDependencies:
-  - '@tailwindcss/oxide'
+  - "@tailwindcss/oxide"
   - esbuild
 
 ignoredBuiltDependencies:
   - msw
+
+allowBuilds:
+  esbuild: set this to true or false
+  msw: set this to true or false

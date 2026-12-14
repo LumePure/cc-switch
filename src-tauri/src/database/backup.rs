@@ -72,6 +72,9 @@ const SYNC_SKIP_TABLES: &[&str] = &[
     "provider_health",
     "proxy_live_backup",
     "usage_daily_rollups",
+    "skill_watch_state",
+    "skill_change_batches",
+    "skill_scan_results",
 ];
 
 /// Tables whose local data is preserved (restored from local snapshot) during WebDAV import.
@@ -81,6 +84,25 @@ const SYNC_PRESERVE_TABLES: &[&str] = &[
     "stream_check_logs",
     "proxy_live_backup",
     "usage_daily_rollups",
+    "skill_watch_state",
+    "skill_change_batches",
+    "skill_scan_results",
+];
+
+/// Parent tables precede children; restore_tables clears them in reverse order.
+const SKILLS_TABLES: &[&str] = &[
+    "skills",
+    "skill_repos",
+    "skill_watch_state",
+    "skill_change_batches",
+    "skill_scan_config",
+    "skill_scan_results",
+    "skill_expert_teams",
+    "skill_expert_team_members",
+    "skill_classifications",
+    "skill_summary_cache",
+    "skill_expert_team_revisions",
+    "skill_update_policies",
 ];
 
 /// A database backup entry for the UI
@@ -102,7 +124,15 @@ impl Database {
     /// Export SQL for sync (WebDAV), skipping local-only tables' data
     pub fn export_sql_string_for_sync(&self) -> Result<String, AppError> {
         let snapshot = self.snapshot_to_memory()?;
-        Self::dump_sql(&snapshot, SYNC_SKIP_TABLES)
+        let mut skip = SYNC_SKIP_TABLES.to_vec();
+        if crate::settings::get_skills_external_management() {
+            skip.extend_from_slice(SKILLS_TABLES);
+            snapshot.execute(
+                "DELETE FROM settings WHERE key LIKE 'skills\\_%' ESCAPE '\\'",
+                [],
+            )?;
+        }
+        Self::dump_sql(&snapshot, &skip)
     }
 
     /// 导出为 SQLite 兼容的 SQL 文本
@@ -141,11 +171,26 @@ impl Database {
         self.import_sql_string_inner(sql_raw, SYNC_PRESERVE_TABLES)
     }
 
+    pub(crate) fn import_config_only_snapshot(&self, sql_raw: &str) -> Result<String, AppError> {
+        let mut tables = SYNC_PRESERVE_TABLES.to_vec();
+        tables.extend_from_slice(SKILLS_TABLES);
+        self.import_sql_string_inner(sql_raw, &tables)
+    }
+
     fn import_sql_string_inner(
         &self,
         sql_raw: &str,
         preserve_tables: &[&str],
     ) -> Result<String, AppError> {
+        let preserve_skills = crate::settings::get_skills_external_management()
+            || preserve_tables.contains(&"skills");
+        let mut preserved = preserve_tables.to_vec();
+        if preserve_skills {
+            // Normalize dependency order even when the transport already preserves scan tables.
+            preserved.retain(|table| !SKILLS_TABLES.contains(table));
+            preserved.extend_from_slice(SKILLS_TABLES);
+        }
+        let preserve_tables = preserved.as_slice();
         let sql_content = sql_raw.trim_start_matches('\u{feff}');
         Self::validate_cc_switch_sql_export(sql_content)?;
 
@@ -183,6 +228,9 @@ impl Database {
         Self::validate_basic_state(&temp_conn)?;
         if let Some(local_snapshot) = local_snapshot.as_ref() {
             Self::restore_tables(local_snapshot, &temp_conn, preserve_tables)?;
+            if preserve_skills {
+                Self::restore_skill_settings(local_snapshot, &temp_conn)?;
+            }
         }
 
         // 使用 Backup 将临时库原子写回主库
@@ -237,6 +285,11 @@ impl Database {
         target_conn: &Connection,
         tables: &[&str],
     ) -> Result<(), AppError> {
+        for table in tables.iter().rev() {
+            if Self::table_exists(target_conn, table)? {
+                target_conn.execute(&format!("DELETE FROM \"{table}\""), [])?;
+            }
+        }
         for table in tables {
             if !Self::table_exists(source_conn, table)? || !Self::table_exists(target_conn, table)?
             {
@@ -247,10 +300,6 @@ impl Database {
             if columns.is_empty() {
                 continue;
             }
-
-            target_conn
-                .execute(&format!("DELETE FROM \"{table}\""), [])
-                .map_err(|e| AppError::Database(format!("清空表 {table} 失败: {e}")))?;
 
             let placeholders = (1..=columns.len())
                 .map(|idx| format!("?{idx}"))
@@ -285,6 +334,26 @@ impl Database {
             }
         }
 
+        Ok(())
+    }
+
+    fn restore_skill_settings(source: &Connection, target: &Connection) -> Result<(), AppError> {
+        target.execute(
+            "DELETE FROM settings WHERE key LIKE 'skills\\_%' ESCAPE '\\'",
+            [],
+        )?;
+        let mut stmt = source
+            .prepare("SELECT key, value FROM settings WHERE key LIKE 'skills\\_%' ESCAPE '\\'")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (key, value) = row?;
+            target.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                [&key, &value],
+            )?;
+        }
         Ok(())
     }
 
@@ -632,13 +701,26 @@ impl Database {
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_default();
 
-        // Step 2: Open the backup file and restore it to the main database
+        // Stage and validate before replacing the live DB; keep device-owned Skills.
         let source_conn =
             Connection::open(&backup_path).map_err(|e| AppError::Database(e.to_string()))?;
+        let mut staged = Connection::open_in_memory()?;
+        {
+            let backup = Backup::new(&source_conn, &mut staged)?;
+            backup.step(-1)?;
+        }
+        Self::create_tables_on_conn(&staged)?;
+        Self::apply_schema_migrations_on_conn(&staged)?;
+        Self::validate_basic_state(&staged)?;
+        if crate::settings::get_skills_external_management() {
+            let local = self.snapshot_to_memory()?;
+            Self::restore_tables(&local, &staged, SKILLS_TABLES)?;
+            Self::restore_skill_settings(&local, &staged)?;
+        }
 
         {
             let mut main_conn = lock_conn!(self.conn);
-            let backup = Backup::new(&source_conn, &mut main_conn)
+            let backup = Backup::new(&staged, &mut main_conn)
                 .map_err(|e| AppError::Database(e.to_string()))?;
             backup
                 .step(-1)
@@ -751,6 +833,44 @@ mod tests {
     use serial_test::serial;
 
     #[test]
+    fn external_skills_restore_keeps_local_members_and_provider_changes() -> Result<(), AppError> {
+        let local = Database::memory()?;
+        let remote = Database::memory()?;
+        let source = local.snapshot_to_memory()?;
+        let target = remote.snapshot_to_memory()?;
+        for (conn, name) in [(&source, "local"), (&target, "remote")] {
+            conn.execute("INSERT INTO skill_expert_teams (id,name,description,kind,status,created_at,updated_at) VALUES (?1,?1,'description','virtual','active',1,1)", [name])?;
+            conn.execute("INSERT INTO skill_expert_team_members (team_id,skill_directory,skill_name,description) VALUES (?1,?1,?1,'member')", [name])?;
+            conn.execute(
+                "INSERT INTO settings (key,value) VALUES ('skills_ssot_migration_pending',?1)",
+                [name],
+            )?;
+        }
+        target.execute("INSERT INTO providers (id,app_type,name,settings_config,meta) VALUES ('remote-provider','claude','Remote','{}','{}')", [])?;
+        target.execute_batch("PRAGMA foreign_keys=ON;")?;
+        Database::restore_tables(&source, &target, super::SKILLS_TABLES)?;
+        Database::restore_skill_settings(&source, &target)?;
+        let member: String =
+            target.query_row("SELECT team_id FROM skill_expert_team_members", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(member, "local");
+        let marker: String = target.query_row(
+            "SELECT value FROM settings WHERE key='skills_ssot_migration_pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(marker, "local");
+        let count: i64 = target.query_row(
+            "SELECT COUNT(*) FROM providers WHERE id='remote-provider'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[test]
     fn import_rejects_cross_file_statements_and_leaves_no_file_behind() -> Result<(), AppError> {
         // `VACUUM INTO` 是关键字扫描方案最容易漏的一条：它不含 "ATTACH" 字样，
         // 却和 ATTACH 一样落到 `AuthAction::Attach`（实测），因此同一条规则挡住两者。
@@ -860,6 +980,33 @@ mod tests {
                 ) VALUES ('local-provider', 'Local Provider', 'claude', 'operational', 1, 'ok', 42, 200, 'claude-3', 0, 1000)",
                 [],
             )?;
+            conn.execute(
+                "INSERT INTO skill_watch_state (
+                    id, snapshot_json, snapshot_hash, fingerprint, updated_at
+                ) VALUES (1, '{}', 'snapshot-hash', 'local-fingerprint', 1000)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO skill_change_batches (
+                    id, status, before_snapshot_json, before_hash, latest_fingerprint,
+                    changes_json, first_event_at, last_event_at, ready_at, created_at, updated_at
+                ) VALUES (
+                    'local-batch', 'ready', '{}', 'before-hash', 'local-fingerprint',
+                    '[]', 1000, 1001, 1002, 1000, 1002
+                )",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO skill_scan_results (
+                    batch_id, provider_app_type, provider_id, model_id, protocol,
+                    request_manifest_json, manifest_hash, input_chars,
+                    estimated_input_tokens, started_at
+                ) VALUES (
+                    'local-batch', 'codex', 'provider-1', 'model-1', 'openai_chat',
+                    '{}', 'manifest-hash', 10, 3, 1003
+                )",
+                [],
+            )?;
         }
 
         local_db.import_sql_string_for_sync(&remote_sql)?;
@@ -877,7 +1024,14 @@ mod tests {
             "remote config should be imported"
         );
 
-        let (request_logs, rollups, stream_logs): (i64, i64, i64) = {
+        let (request_logs, rollups, stream_logs, watch_state, batches, scan_results): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = {
             let conn = crate::database::lock_conn!(local_db.conn);
             let request_logs =
                 conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
@@ -891,13 +1045,44 @@ mod tests {
                 conn.query_row("SELECT COUNT(*) FROM stream_check_logs", [], |row| {
                     row.get(0)
                 })?;
-            (request_logs, rollups, stream_logs)
+            let watch_state =
+                conn.query_row("SELECT COUNT(*) FROM skill_watch_state", [], |row| {
+                    row.get(0)
+                })?;
+            let batches =
+                conn.query_row("SELECT COUNT(*) FROM skill_change_batches", [], |row| {
+                    row.get(0)
+                })?;
+            let scan_results =
+                conn.query_row("SELECT COUNT(*) FROM skill_scan_results", [], |row| {
+                    row.get(0)
+                })?;
+            (
+                request_logs,
+                rollups,
+                stream_logs,
+                watch_state,
+                batches,
+                scan_results,
+            )
         };
         assert_eq!(request_logs, 1, "local request logs should be preserved");
         assert_eq!(rollups, 1, "local rollups should be preserved");
         assert_eq!(
             stream_logs, 1,
             "local stream check logs should be preserved"
+        );
+        assert_eq!(
+            watch_state, 1,
+            "local Skills watcher state should be preserved"
+        );
+        assert_eq!(
+            batches, 1,
+            "local Skills change batches should be preserved"
+        );
+        assert_eq!(
+            scan_results, 1,
+            "local Skills scan results should be preserved"
         );
 
         Ok(())

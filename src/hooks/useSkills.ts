@@ -1,3 +1,5 @@
+import { useEffect } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   useMutation,
   useQuery,
@@ -6,15 +8,31 @@ import {
 } from "@tanstack/react-query";
 import {
   skillsApi,
+  SKILL_CHANGE_READY_EVENT,
   type SkillBackupEntry,
+  type SkillChangeBatchSummary,
   type DiscoverableSkill,
   type ImportSkillSelection,
   type InstalledSkill,
+  type SkillExpertTeam,
+  type MergeSkillExpertTeamsRequest,
+  type SplitSkillExpertTeamRequest,
+  type UpdateSkillExpertTeamRequest,
+  type ClassifySkillEntitiesRequest,
+  type SaveSkillClassificationRequest,
   type SkillUpdateInfo,
+  type SkillUpdatePolicy,
   type SkillsShSearchResult,
 } from "@/lib/api/skills";
 import type { AppId } from "@/lib/api/types";
 import { mergeImportedSkills } from "@/hooks/useSkills.helpers";
+import { runSequentialBulkAction } from "@/lib/utils/sequentialBulkAction";
+
+const PENDING_SKILL_CHANGE_BATCHES_QUERY_KEY = [
+  "skills",
+  "change-batches",
+  "pending",
+] as const;
 
 /**
  * 查询所有已安装的 Skills
@@ -28,6 +46,185 @@ export function useInstalledSkills() {
     staleTime: Infinity,
     placeholderData: keepPreviousData,
   });
+}
+
+/** 获取 CC Switch 中已确认的专家团。 */
+export function useSkillExpertTeams() {
+  return useQuery({
+    queryKey: ["skills", "expert-teams"],
+    queryFn: () => skillsApi.getExpertTeams(),
+    staleTime: 30 * 1000,
+  });
+}
+
+export function useSkillExpertMemberCandidates(enabled = true) {
+  return useQuery({
+    queryKey: ["skills", "expert-team-member-candidates"],
+    queryFn: () => skillsApi.getExpertMemberCandidates(),
+    staleTime: 30 * 1000,
+    enabled,
+  });
+}
+
+export function useSkillExpertTeamRevisions(
+  teamId: string | undefined,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["skills", "expert-team-revisions", teamId],
+    queryFn: () => skillsApi.getExpertTeamRevisions(teamId!),
+    enabled: enabled && Boolean(teamId),
+  });
+}
+
+function invalidateExpertTeamQueries(
+  queryClient: ReturnType<typeof useQueryClient>,
+) {
+  queryClient.invalidateQueries({ queryKey: ["skills", "expert-teams"] });
+  queryClient.invalidateQueries({ queryKey: ["skills", "installed"] });
+  queryClient.invalidateQueries({ queryKey: ["skills", "classifications"] });
+  queryClient.invalidateQueries({
+    queryKey: ["skills", "expert-team-member-candidates"],
+  });
+}
+
+export function useUpdateSkillExpertTeam() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (request: UpdateSkillExpertTeamRequest) =>
+      skillsApi.updateExpertTeam(request),
+    onSuccess: () => invalidateExpertTeamQueries(queryClient),
+  });
+}
+
+export function useMergeSkillExpertTeams() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (request: MergeSkillExpertTeamsRequest) =>
+      skillsApi.mergeExpertTeams(request),
+    onSuccess: () => invalidateExpertTeamQueries(queryClient),
+  });
+}
+
+export function useSplitSkillExpertTeam() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (request: SplitSkillExpertTeamRequest) =>
+      skillsApi.splitExpertTeam(request),
+    onSuccess: () => invalidateExpertTeamQueries(queryClient),
+  });
+}
+
+export function useArchiveSkillExpertTeam() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (teamId: string) => skillsApi.archiveExpertTeam(teamId),
+    onSuccess: () => invalidateExpertTeamQueries(queryClient),
+  });
+}
+
+export function useRestoreSkillExpertTeamRevision() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ teamId, revision }: { teamId: string; revision: number }) =>
+      skillsApi.restoreExpertTeamRevision(teamId, revision),
+    onSuccess: (_data, variables) => {
+      invalidateExpertTeamQueries(queryClient);
+      queryClient.invalidateQueries({
+        queryKey: ["skills", "expert-team-revisions", variables.teamId],
+      });
+    },
+  });
+}
+
+export function useRebuildSkillExpertTeam() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (teamId: string) => skillsApi.rebuildExpertTeam(teamId),
+    onSuccess: (_data, teamId) => {
+      invalidateExpertTeamQueries(queryClient);
+      queryClient.invalidateQueries({
+        queryKey: ["skills", "expert-team-revisions", teamId],
+      });
+    },
+  });
+}
+
+export function useSkillCategoryDefinitions() {
+  return useQuery({
+    queryKey: ["skills", "category-definitions"],
+    queryFn: () => skillsApi.getCategoryDefinitions(),
+    staleTime: Infinity,
+  });
+}
+
+export function useSkillClassifications() {
+  return useQuery({
+    queryKey: ["skills", "classifications"],
+    queryFn: () => skillsApi.getClassifications(),
+    staleTime: 30 * 1000,
+  });
+}
+
+export function useSaveSkillClassification() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (request: SaveSkillClassificationRequest) =>
+      skillsApi.saveClassification(request),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["skills", "classifications"],
+      });
+      queryClient.invalidateQueries({ queryKey: ["skills", "expert-teams"] });
+    },
+  });
+}
+
+export function useClassifySkillEntities() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (request: ClassifySkillEntitiesRequest) =>
+      skillsApi.classifyEntities(request),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["skills", "classifications"],
+      });
+      queryClient.invalidateQueries({ queryKey: ["skills", "expert-teams"] });
+    },
+  });
+}
+
+/** 获取待扫描批次，并在监听到新的稳定批次时立即更新 Skills 页面入口。 */
+export function usePendingSkillChangeBatches() {
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: PENDING_SKILL_CHANGE_BATCHES_QUERY_KEY,
+    queryFn: () => skillsApi.getPendingChangeBatches(),
+  });
+
+  useEffect(() => {
+    let active = true;
+    const unlisten = listen<SkillChangeBatchSummary>(
+      SKILL_CHANGE_READY_EVENT,
+      (event) => {
+        if (!active) return;
+        queryClient.setQueryData<SkillChangeBatchSummary[]>(
+          PENDING_SKILL_CHANGE_BATCHES_QUERY_KEY,
+          (existing = []) => [
+            ...existing.filter((batch) => batch.id !== event.payload.id),
+            event.payload,
+          ],
+        );
+      },
+    );
+
+    return () => {
+      active = false;
+      void unlisten.then((dispose) => dispose());
+    };
+  }, [queryClient]);
+
+  return query;
 }
 
 export function useSkillBackups() {
@@ -185,6 +382,27 @@ export function useToggleSkillApp() {
   });
 }
 
+/** Toggle multiple Skills serially because each operation writes app files. */
+export function useBulkToggleSkillApp() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      ids,
+      app,
+      enabled,
+    }: {
+      ids: string[];
+      app: AppId;
+      enabled: boolean;
+    }) =>
+      runSequentialBulkAction(ids, (id) =>
+        skillsApi.toggleApp(id, app, enabled),
+      ),
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: ["skills", "installed"] }),
+  });
+}
+
 /**
  * 扫描未管理的 Skills
  *
@@ -332,6 +550,23 @@ export function useUpdateSkill() {
   });
 }
 
+export function useSaveSkillUpdatePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policy: SkillUpdatePolicy) =>
+      skillsApi.saveUpdatePolicy(policy),
+    onSuccess: (policy) => {
+      queryClient.setQueryData<SkillUpdateInfo[]>(
+        ["skills", "updates"],
+        (existing) =>
+          existing?.map((update) =>
+            update.id === policy.skillId ? { ...update, policy } : update,
+          ),
+      );
+    },
+  });
+}
+
 // ========== skills.sh 搜索 ==========
 
 /**
@@ -356,6 +591,8 @@ export function useSearchSkillsSh(
 
 export type {
   InstalledSkill,
+  SkillChangeBatchSummary,
+  SkillExpertTeam,
   DiscoverableSkill,
   ImportSkillSelection,
   SkillBackupEntry,

@@ -97,6 +97,33 @@ export interface SkillUpdateInfo {
   name: string;
   currentHash?: string;
   remoteHash: string;
+  analysis?: SkillUpdateAnalysis;
+  policy: SkillUpdatePolicy;
+}
+
+export type SkillUpdatePolicyMode = "review" | "auto" | "pinned" | "ignore";
+
+export interface SkillUpdatePolicy {
+  skillId: string;
+  mode: SkillUpdatePolicyMode;
+  pinnedRef?: string;
+  ignoredHash?: string;
+  trusted: boolean;
+  updatedAt: number;
+}
+
+export interface SkillFileChange {
+  path: string;
+  kind: "added" | "modified" | "removed" | "renamed";
+  previousPath?: string;
+}
+
+export interface SkillUpdateAnalysis {
+  fileChanges: SkillFileChange[];
+  localRiskSummary: SkillRiskSummary;
+  remoteRiskSummary: SkillRiskSummary;
+  remoteRiskFindings: SkillRiskFinding[];
+  highRiskDelta: number;
 }
 
 /** 存储位置迁移结果 */
@@ -131,6 +158,304 @@ export interface SkillRepo {
   name: string;
   branch: string;
   enabled: boolean;
+}
+
+export interface SkillChange {
+  kind: "added" | "modified" | "removed" | "renamed" | "lock_updated";
+  skill?: string;
+  previousSkill?: string;
+  changedFiles: string[];
+}
+
+export interface SkillChangeBatchSummary {
+  id: string;
+  status: "ready" | "review" | "failed";
+  changes: SkillChange[];
+  firstEventAt: number;
+  lastEventAt: number;
+  readyAt?: number;
+}
+
+export const SKILL_CHANGE_READY_EVENT = "skills-change-batch-ready";
+
+export interface SkillScanConfig {
+  enabled: boolean;
+  appType: AppType;
+  providerId: string;
+  modelId: string;
+  protocol: "openai_chat";
+  inputPricePerMillion?: string;
+  updatedAt: number;
+}
+
+export interface SkillScanProviderOption {
+  appType: AppType;
+  providerId: string;
+  providerName: string;
+  defaultModel?: string;
+  declaredApiFormat?: string;
+  hasBaseUrl: boolean;
+  hasApiKey: boolean;
+  recommendedForOpenaiChat: boolean;
+}
+
+export interface SkillScanProviderSummary {
+  appType: AppType;
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  protocol: "openai_chat";
+}
+
+export interface SkillScanFile {
+  path: string;
+  skillDirectory: string;
+  mode: "summary" | "full";
+  bytes: number;
+  chars: number;
+  sha256: string;
+}
+
+export interface SkippedSkillScanFile {
+  path: string;
+  reason: string;
+}
+
+export interface SkillScanInputSummary {
+  directory: string;
+  sourceKey: string;
+  changeKinds: string[];
+  removed: boolean;
+  contentHash?: string;
+  cachedSummary: boolean;
+}
+
+export interface SkillRiskFinding {
+  skillDirectory: string;
+  path: string;
+  severity: "high" | "medium" | "low";
+  category:
+    | "script"
+    | "binary"
+    | "network"
+    | "environment"
+    | "credential"
+    | "dangerous-command";
+  indicator: string;
+}
+
+export interface SkillRiskSummary {
+  high: number;
+  medium: number;
+  low: number;
+}
+
+export interface SkillScanPreflight {
+  batchId: string;
+  provider: SkillScanProviderSummary;
+  manifestHash: string;
+  files: SkillScanFile[];
+  skippedFiles: SkippedSkillScanFile[];
+  skills: SkillScanInputSummary[];
+  inputChars: number;
+  estimatedInputTokens: number;
+  estimatedUncachedInputTokens: number;
+  estimatedSavedTokens: number;
+  cachedSkillCount: number;
+  riskSummary: SkillRiskSummary;
+  riskFindings: SkillRiskFinding[];
+  inputPricePerMillion?: string;
+  estimatedInputCost?: string;
+}
+
+export interface ScannedSkillSummary {
+  directory: string;
+  name: string;
+  summary: string;
+  capabilities: string[];
+  sourceKey: string;
+}
+
+export interface ExpertTeamSuggestion {
+  id: string;
+  kind: "upstream" | "virtual";
+  upstreamKey?: string;
+  skillName?: string;
+  name: string;
+  description: string;
+  categories?: string[];
+  memberDirectories: string[];
+  reason: string;
+  changesSkillDirectories: boolean;
+}
+
+export interface SkillScanReview {
+  batchId: string;
+  status: "review";
+  provider: SkillScanProviderSummary;
+  manifestHash: string;
+  files: SkillScanFile[];
+  inputChars: number;
+  estimatedInputTokens: number;
+  estimatedInputCost?: string;
+  riskSummary: SkillRiskSummary;
+  riskFindings: SkillRiskFinding[];
+  skills: ScannedSkillSummary[];
+  teams: ExpertTeamSuggestion[];
+  reconciledVirtualTeamIds?: string[];
+  completedAt: number;
+}
+
+export interface SkillExpertTeamMember {
+  skillDirectory: string;
+  skillName: string;
+  description: string;
+  sourceKey?: string;
+  instructionPath?: string;
+  capabilities: string[];
+}
+
+/** Stable CC Switch-only category ids. AI may only choose from this taxonomy. */
+export const SKILL_CATEGORY_IDS = [
+  "office-suite",
+  "general-productivity",
+  "engineering",
+  "devops-cloud",
+  "data-ai",
+  "product-design",
+  "research-knowledge",
+  "content",
+  "marketing",
+  "sales",
+  "operations",
+  "finance",
+] as const;
+
+export const EXPERT_TEAM_CATEGORY_IDS = SKILL_CATEGORY_IDS;
+export type SkillCategoryId = (typeof SKILL_CATEGORY_IDS)[number];
+
+export interface SkillCategoryDefinition {
+  id: SkillCategoryId;
+  description: string;
+  examples: string[];
+  excludes: string[];
+}
+
+export interface SkillClassification {
+  entityKind: "skill" | "expert_team";
+  entityId: string;
+  primaryCategory?: SkillCategoryId;
+  secondaryCategories: SkillCategoryId[];
+  platformTags: string[];
+  capabilityTags: string[];
+  status: "unclassified" | "classified" | "stale";
+  source: "none" | "ai" | "manual" | "rule";
+  confidence?: number;
+  reason?: string;
+  locked: boolean;
+  taxonomyVersion: number;
+  contentHash?: string;
+  classifiedAt?: number;
+  updatedAt: number;
+}
+
+export interface SaveSkillClassificationRequest {
+  entityKind: "skill" | "expert_team";
+  entityId: string;
+  primaryCategory: SkillCategoryId;
+  secondaryCategories: SkillCategoryId[];
+  platformTags: string[];
+  capabilityTags: string[];
+  locked: boolean;
+}
+
+export interface ClassifySkillEntitiesRequest {
+  teamIds: string[];
+  skillDirectories: string[];
+  includeTeamMembers: boolean;
+  force: boolean;
+}
+
+export interface ClassifySkillEntitiesResult {
+  provider: SkillScanProviderSummary;
+  classifications: SkillClassification[];
+}
+
+export interface SkillExpertTeam {
+  id: string;
+  name: string;
+  description: string;
+  categories: string[];
+  classification: SkillClassification;
+  kind: "upstream" | "virtual";
+  upstreamKey?: string;
+  projectionDirectory?: string;
+  status: "active" | "archived";
+  members: SkillExpertTeamMember[];
+  insights: SkillExpertTeamInsights;
+  updatedAt: number;
+}
+
+export interface SkillExpertTeamHealthIssue {
+  code: string;
+  severity: "error" | "warning";
+  skillDirectory?: string;
+}
+
+export interface SkillExpertTeamContextBudget {
+  catalogTokens: number;
+  allMemberTokens: number;
+  routedPeakTokens: number;
+  estimatedSavedTokens: number;
+}
+
+export interface SkillExpertTeamRoute {
+  skillDirectory: string;
+  skillName: string;
+  description: string;
+  capabilities: string[];
+  instructionPath: string;
+  estimatedTokens: number;
+  available: boolean;
+}
+
+export interface SkillExpertTeamInsights {
+  healthStatus: "healthy" | "warning" | "error";
+  healthIssues: SkillExpertTeamHealthIssue[];
+  contextBudget: SkillExpertTeamContextBudget;
+  routes: SkillExpertTeamRoute[];
+}
+
+export interface UpdateSkillExpertTeamRequest {
+  teamId: string;
+  name: string;
+  description: string;
+  memberDirectories?: string[];
+}
+
+export interface MergeSkillExpertTeamsRequest {
+  teamIds: string[];
+  name: string;
+  description: string;
+}
+
+export interface SplitSkillExpertTeamRequest {
+  teamId: string;
+  memberDirectories: string[];
+  name: string;
+  description: string;
+}
+
+export interface SkillExpertTeamRevision {
+  revision: number;
+  operation: "edit" | "merge" | "split" | "archive" | "restore" | "rebuild";
+  createdAt: number;
+}
+
+export interface ApplySkillExpertTeamsResult {
+  teams: SkillExpertTeam[];
+  projectionDirectories: string[];
+  backupPaths: string[];
 }
 
 // ========== API ==========
@@ -206,6 +531,16 @@ export const skillsApi = {
     return await invoke("update_skill", { id });
   },
 
+  async getUpdatePolicy(skillId: string): Promise<SkillUpdatePolicy> {
+    return await invoke("get_skill_update_policy", { skillId });
+  },
+
+  async saveUpdatePolicy(
+    policy: SkillUpdatePolicy,
+  ): Promise<SkillUpdatePolicy> {
+    return await invoke("save_skill_update_policy", { policy });
+  },
+
   /** 迁移 Skill 存储位置 */
   async migrateStorage(
     target: "cc_switch" | "unified",
@@ -220,6 +555,145 @@ export const skillsApi = {
     offset: number,
   ): Promise<SkillsShSearchResult> {
     return await invoke("search_skills_sh", { query, limit, offset });
+  },
+
+  /** 获取已经稳定、等待用户处理的外部 Skills 变化批次。 */
+  async getPendingChangeBatches(): Promise<SkillChangeBatchSummary[]> {
+    return await invoke("get_pending_skill_change_batches");
+  },
+
+  /** 忽略一个外部 Skills 变化批次。 */
+  async dismissChangeBatch(id: string): Promise<void> {
+    return await invoke("dismiss_skill_change_batch", { id });
+  },
+
+  /** 获取 LLM 扫描配置（不包含 API Key）。 */
+  async getScanConfig(): Promise<SkillScanConfig | null> {
+    return await invoke("get_skill_scan_config");
+  },
+
+  /** 保存 LLM 扫描配置；Provider 凭据仍由后端引用。 */
+  async saveScanConfig(config: SkillScanConfig): Promise<SkillScanConfig> {
+    return await invoke("save_skill_scan_config", { config });
+  },
+
+  /** 获取可用于扫描的 Provider 摘要，不返回 Provider 配置或凭据。 */
+  async listScanProviderOptions(): Promise<SkillScanProviderOption[]> {
+    return await invoke("list_skill_scan_provider_options");
+  },
+
+  /** 本地生成将发送给 LLM 的精确文件清单和费用估算。 */
+  async previewChangeScan(batchId: string): Promise<SkillScanPreflight> {
+    return await invoke("preview_skill_change_scan", { batchId });
+  },
+
+  /** 在清单哈希仍一致时执行扫描。 */
+  async scanChangeBatch(
+    batchId: string,
+    expectedManifestHash: string,
+  ): Promise<SkillScanReview> {
+    return await invoke("scan_skill_change_batch", {
+      batchId,
+      expectedManifestHash,
+    });
+  },
+
+  /** 获取已持久化的扫描审核结果。 */
+  async getScanReview(batchId: string): Promise<SkillScanReview | null> {
+    return await invoke("get_skill_scan_review", { batchId });
+  },
+
+  /** 获取 CC Switch 中已确认的专家团。 */
+  async getExpertTeams(): Promise<SkillExpertTeam[]> {
+    return await invoke("get_skill_expert_teams");
+  },
+
+  /** 获取可加入虚拟专家团的单 Skill。 */
+  async getExpertMemberCandidates(): Promise<SkillExpertTeamMember[]> {
+    return await invoke("get_skill_expert_member_candidates");
+  },
+
+  /** 修改专家团元数据；虚拟团还可调整成员。 */
+  async updateExpertTeam(
+    request: UpdateSkillExpertTeamRequest,
+  ): Promise<SkillExpertTeam> {
+    return await invoke("update_skill_expert_team", { request });
+  },
+
+  /** 合并两个或更多虚拟专家团。 */
+  async mergeExpertTeams(
+    request: MergeSkillExpertTeamsRequest,
+  ): Promise<SkillExpertTeam> {
+    return await invoke("merge_skill_expert_teams", { request });
+  },
+
+  /** 从虚拟专家团拆出一个新团队。 */
+  async splitExpertTeam(
+    request: SplitSkillExpertTeamRequest,
+  ): Promise<SkillExpertTeam[]> {
+    return await invoke("split_skill_expert_team", { request });
+  },
+
+  /** 归档虚拟专家团。 */
+  async archiveExpertTeam(teamId: string): Promise<boolean> {
+    return await invoke("archive_skill_expert_team", { teamId });
+  },
+
+  /** 获取专家团修订历史。 */
+  async getExpertTeamRevisions(
+    teamId: string,
+  ): Promise<SkillExpertTeamRevision[]> {
+    return await invoke("get_skill_expert_team_revisions", { teamId });
+  },
+
+  /** 恢复专家团历史版本。 */
+  async restoreExpertTeamRevision(
+    teamId: string,
+    revision: number,
+  ): Promise<SkillExpertTeam> {
+    return await invoke("restore_skill_expert_team_revision", {
+      teamId,
+      revision,
+    });
+  },
+
+  /** 从仓库重新构建上游专家团。 */
+  async rebuildExpertTeam(teamId: string): Promise<SkillExpertTeam> {
+    return await invoke("rebuild_skill_expert_team", { teamId });
+  },
+
+  /** 应用扫描审核中选定的专家团。 */
+  async applyExpertTeams(
+    batchId: string,
+    selectedTeamIds: string[],
+  ): Promise<ApplySkillExpertTeamsResult> {
+    return await invoke("apply_skill_expert_teams", {
+      request: { batchId, selectedTeamIds },
+    });
+  },
+
+  /** 获取分类定义。 */
+  async getCategoryDefinitions(): Promise<SkillCategoryDefinition[]> {
+    return await invoke("get_skill_category_definitions");
+  },
+
+  /** 获取所有单 Skill 与专家团分类。 */
+  async getClassifications(): Promise<SkillClassification[]> {
+    return await invoke("get_skill_classifications");
+  },
+
+  /** 手工保存分类，并可同时锁定。 */
+  async saveClassification(
+    request: SaveSkillClassificationRequest,
+  ): Promise<SkillClassification> {
+    return await invoke("save_skill_classification", { request });
+  },
+
+  /** 使用复用的 Claude/Codex Provider 对选中实体批量分类。 */
+  async classifyEntities(
+    request: ClassifySkillEntitiesRequest,
+  ): Promise<ClassifySkillEntitiesResult> {
+    return await invoke("classify_skill_entities", { request });
   },
 
   // ========== 兼容旧 API ==========

@@ -12,6 +12,7 @@ use crate::database::backup::BackupEntry;
 use crate::database::Database;
 use crate::error::AppError;
 use crate::services::provider::ProviderService;
+use crate::services::skill::skill_state_write_guard;
 use crate::store::AppState;
 
 // ─── File import/export ──────────────────────────────────────
@@ -47,7 +48,10 @@ pub async fn import_config_from_file(
     let db_for_sync = db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path_buf = PathBuf::from(&filePath);
-        let backup_id = db.import_sql(&path_buf)?;
+        let backup_id = {
+            let _skill_state_guard = skill_state_write_guard();
+            db.import_sql(&path_buf)?
+        };
         let warning = post_sync_warning_from_result(Ok(run_post_import_sync(db_for_sync)));
         if let Some(msg) = warning.as_ref() {
             log::warn!("[Import] post-import sync warning: {msg}");
@@ -154,10 +158,21 @@ pub async fn restore_db_backup(
     filename: String,
 ) -> Result<String, String> {
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || db.restore_from_backup(&filename))
-        .await
-        .map_err(|e| format!("Restore failed: {e}"))?
-        .map_err(|e: AppError| e.to_string())
+    let db_for_sync = db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let restored = {
+            let _skill_state_guard = skill_state_write_guard();
+            db.restore_from_backup(&filename)?
+        };
+        let warning = post_sync_warning_from_result(Ok(run_post_import_sync(db_for_sync)));
+        if let Some(message) = warning {
+            log::warn!("[Restore] post-import sync warning: {message}");
+        }
+        Ok::<_, AppError>(restored)
+    })
+    .await
+    .map_err(|e| format!("Restore failed: {e}"))?
+    .map_err(|e: AppError| e.to_string())
 }
 
 /// Rename a database backup file

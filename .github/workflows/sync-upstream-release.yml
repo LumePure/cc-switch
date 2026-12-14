@@ -1,0 +1,165 @@
+name: Sync official release
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      base_branch:
+        description: Branch that receives the upstream sync PR
+        required: false
+        type: string
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-release-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'farion1231/cc-switch'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPOSITORY: farion1231/cc-switch
+      BASE_BRANCH: ${{ inputs.base_branch || vars.UPSTREAM_SYNC_BASE_BRANCH || github.event.repository.default_branch }}
+    steps:
+      - name: Check out sync base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+
+      - name: Find latest stable upstream tag
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+
+          latest_tag="$({
+            git ls-remote --tags --refs upstream 'v*' \
+              | awk '{ sub("refs/tags/", "", $2); print $2 }' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1
+          } || true)"
+          if [[ -z "$latest_tag" ]]; then
+            echo "No stable semantic-version tag was found in ${UPSTREAM_REPOSITORY}." >&2
+            exit 1
+          fi
+
+          upstream_ref="refs/tags/upstream-${latest_tag}"
+          git fetch --no-tags upstream "refs/tags/${latest_tag}:${upstream_ref}"
+          upstream_commit="$(git rev-list -n 1 "$upstream_ref")"
+          sync_branch="automation/upstream-${latest_tag}"
+
+          echo "latest_tag=${latest_tag}" >> "$GITHUB_OUTPUT"
+          echo "upstream_ref=${upstream_ref}" >> "$GITHUB_OUTPUT"
+          echo "upstream_commit=${upstream_commit}" >> "$GITHUB_OUTPUT"
+          echo "sync_branch=${sync_branch}" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$upstream_commit" HEAD; then
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+            echo "Official ${latest_tag} is already contained in ${BASE_BRANCH}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "needs_sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge official tag on a review branch
+        id: merge
+        if: steps.upstream.outputs.needs_sync == 'true'
+        shell: bash
+        env:
+          LATEST_TAG: ${{ steps.upstream.outputs.latest_tag }}
+          UPSTREAM_REF: ${{ steps.upstream.outputs.upstream_ref }}
+          SYNC_BRANCH: ${{ steps.upstream.outputs.sync_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$SYNC_BRANCH"
+
+          if git merge --no-ff --no-edit "$UPSTREAM_REF"; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          conflict_files="$(git diff --name-only --diff-filter=U)"
+          git merge --abort
+          echo "merged=false" >> "$GITHUB_OUTPUT"
+          {
+            echo "conflict_files<<EOF"
+            echo "$conflict_files"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "Official ${LATEST_TAG} conflicts with ${BASE_BRANCH}; no branch was pushed." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open conflict issue
+        if: steps.upstream.outputs.needs_sync == 'true' && steps.merge.outputs.merged == 'false'
+        shell: bash
+        env:
+          LATEST_TAG: ${{ steps.upstream.outputs.latest_tag }}
+          CONFLICT_FILES: ${{ steps.merge.outputs.conflict_files }}
+        run: |
+          set -euo pipefail
+          title="Upstream sync conflict: ${LATEST_TAG}"
+          existing="$(gh issue list --state open --search "${title} in:title" --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            echo "Conflict issue #${existing} is already open." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          body_file="$(mktemp)"
+          {
+            echo "The scheduled upstream sync could not merge official tag \`${LATEST_TAG}\` into \`${BASE_BRANCH}\`."
+            echo
+            echo "Conflicting files:"
+            echo '```text'
+            echo "$CONFLICT_FILES"
+            echo '```'
+            echo
+            echo "No source branch was pushed and no code was merged automatically."
+          } > "$body_file"
+          gh issue create --title "$title" --body-file "$body_file" || {
+            echo "Could not create a conflict issue. Review this workflow run." >> "$GITHUB_STEP_SUMMARY"
+          }
+
+      - name: Push review branch and open pull request
+        if: steps.upstream.outputs.needs_sync == 'true' && steps.merge.outputs.merged == 'true'
+        shell: bash
+        env:
+          LATEST_TAG: ${{ steps.upstream.outputs.latest_tag }}
+          SYNC_BRANCH: ${{ steps.upstream.outputs.sync_branch }}
+        run: |
+          set -euo pipefail
+          git push --force-with-lease origin "$SYNC_BRANCH"
+
+          existing="$(gh pr list --state open --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            echo "Upstream sync PR #${existing} is already open." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          body_file="$(mktemp)"
+          {
+            echo "Merge official CC Switch tag \`${LATEST_TAG}\` into \`${BASE_BRANCH}\`."
+            echo
+            echo "This PR was created automatically for review. It is never auto-merged; repository CI and a manual review remain required."
+          } > "$body_file"
+          pr_url="$(gh pr create \
+            --base "$BASE_BRANCH" \
+            --head "$SYNC_BRANCH" \
+            --title "chore(upstream): sync ${LATEST_TAG}" \
+            --body-file "$body_file")"
+          echo "Created upstream sync PR: ${pr_url}" >> "$GITHUB_STEP_SUMMARY"
+          if gh workflow run ci.yml --ref "$SYNC_BRANCH"; then
+            echo "Dispatched CI for ${SYNC_BRANCH}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Could not dispatch CI automatically; run the CI workflow on ${SYNC_BRANCH}." >> "$GITHUB_STEP_SUMMARY"
+          fi

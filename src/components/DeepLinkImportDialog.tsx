@@ -32,12 +32,18 @@ interface DeeplinkError {
   error: string;
 }
 
-export function DeepLinkImportDialog() {
+export function DeepLinkImportDialog({
+  skillsExternalManagement = false,
+}: {
+  skillsExternalManagement?: boolean;
+}) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [request, setRequest] = useState<DeepLinkImportRequest | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
+  const skillImportBlocked =
+    skillsExternalManagement && request?.resource === "skill";
 
   // 容错判断：MCP 导入结果可能缺少 type 字段
   const isMcpImportResult = (
@@ -101,7 +107,7 @@ export function DeepLinkImportDialog() {
   }, [t]);
 
   const handleImport = async () => {
-    if (!request) return;
+    if (!request || skillImportBlocked) return;
 
     setIsImporting(true);
 
@@ -305,9 +311,14 @@ export function DeepLinkImportDialog() {
               {request.resource === "mcp" && (
                 <McpConfirmation request={request} />
               )}
-              {request.resource === "skill" && (
-                <SkillConfirmation request={request} />
-              )}
+              {request.resource === "skill" &&
+                (skillImportBlocked ? (
+                  <p className="text-sm text-muted-foreground">
+                    {t("skillsManagement.external")}
+                  </p>
+                ) : (
+                  <SkillConfirmation request={request} />
+                ))}
 
               {/* Legacy Provider View */}
               {(request.resource === "provider" || !request.resource) && (
@@ -718,7 +729,10 @@ export function DeepLinkImportDialog() {
               >
                 {t("common.cancel")}
               </Button>
-              <Button onClick={handleImport} disabled={isImporting}>
+              <Button
+                onClick={handleImport}
+                disabled={isImporting || skillImportBlocked}
+              >
                 {isImporting ? t("deeplink.importing") : t("deeplink.import")}
               </Button>
             </DialogFooter>

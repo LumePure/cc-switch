@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CC Switch Skills V2 Dev",
+  "identifier": "com.ccswitch.skillsv2dev",
+  "build": {
+    "devUrl": "http://127.0.0.1:3001",
+    "beforeDevCommand": "node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 3001"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "CC Switch Skills V2 Dev",
+        "titleBarStyle": "Overlay",
+        "width": 1000,
+        "height": 650,
+        "minWidth": 900,
+        "minHeight": 600,
+        "visible": false,
+        "resizable": true,
+        "fullscreen": false,
+        "center": true
+      }
+    ]
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["ccswitch-skills-v2-dev"]
+      }
+    }
+  }
+}

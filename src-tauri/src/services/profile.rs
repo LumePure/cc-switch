@@ -412,7 +412,11 @@ impl ProfileService {
             }
 
             // 4. Skills diff（SkillService 返回 anyhow::Result，收进 warning）
-            if let Some(Some(target_ids)) = payload.skills.get(app) {
+            if let Some(Some(target_ids)) = payload
+                .skills
+                .get(app)
+                .filter(|_| !crate::settings::get_skills_external_management())
+            {
                 let skills = state.db.get_all_installed_skills()?;
                 let current: Vec<(String, bool)> = skills
                     .values()

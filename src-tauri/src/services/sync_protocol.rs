@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,7 @@ use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 use crate::error::AppError;
+use crate::services::skill::{skill_state_read_guard, skill_state_write_guard};
 
 // Re-export archive functions for use by transport layers.
 pub(crate) use super::webdav_sync::archive::{
@@ -24,6 +27,8 @@ pub(crate) use super::webdav_sync::archive::{
 /// Retains historic "webdav" naming for backward compatibility with existing remotes.
 pub(crate) const PROTOCOL_FORMAT: &str = "cc-switch-webdav-sync";
 pub(crate) const PROTOCOL_VERSION: u32 = 2;
+/// Older clients reject v3 rather than treating omitted Skills as deletion.
+pub(crate) const CONFIG_ONLY_PROTOCOL_VERSION: u32 = 3;
 pub(crate) const DB_COMPAT_VERSION: u32 = 6;
 pub(crate) const LEGACY_DB_COMPAT_VERSION: u32 = 5;
 pub(crate) const REMOTE_DB_SQL: &str = "db.sql";
@@ -32,6 +37,52 @@ pub(crate) const REMOTE_MANIFEST: &str = "manifest.json";
 pub(crate) const MAX_DEVICE_NAME_LEN: usize = 64;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_SYNC_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
+// ─── Sync operation lock ────────────────────────────────────
+
+/// Serializes snapshot upload/download operations across every transport.
+///
+/// The lock lives in the transport-agnostic layer because WebDAV and S3 both
+/// replace the same database and Skills SSOT during restore.
+pub fn sync_mutex() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+pub async fn run_with_sync_lock<T, Fut>(operation: Fut) -> Result<T, AppError>
+where
+    Fut: Future<Output = Result<T, AppError>>,
+{
+    let _guard = sync_mutex().lock().await;
+    operation.await
+}
+
+/// Tables whose changes make a remote configuration snapshot stale.
+///
+/// Runtime caches and watcher review state are deliberately excluded. They are
+/// local observations, while expert-team definitions, classifications, and
+/// update policies are user-owned configuration that must follow the snapshot.
+pub(crate) fn should_trigger_auto_sync_for_table(table: &str) -> bool {
+    let normalized = table.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "providers"
+            | "provider_endpoints"
+            | "mcp_servers"
+            | "prompts"
+            | "skills"
+            | "skill_repos"
+            | "skill_scan_config"
+            | "skill_expert_teams"
+            | "skill_expert_team_members"
+            | "skill_classifications"
+            | "skill_expert_team_revisions"
+            | "skill_update_policies"
+            | "profiles"
+            | "settings"
+            | "proxy_config"
+    )
+}
 
 // ─── Error helpers ───────────────────────────────────────────
 
@@ -80,7 +131,7 @@ pub(crate) struct ArtifactMeta {
 
 pub(crate) struct LocalSnapshot {
     pub db_sql: Vec<u8>,
-    pub skills_zip: Vec<u8>,
+    pub skills_zip: Option<Vec<u8>>,
     pub manifest_bytes: Vec<u8>,
     pub manifest_hash: String,
 }
@@ -105,6 +156,9 @@ impl RemoteLayout {
 pub(crate) fn build_local_snapshot(
     db: &crate::database::Database,
 ) -> Result<LocalSnapshot, AppError> {
+    // Export the DB rows and archive the Skills SSOT from one logical snapshot.
+    let _skill_state_guard = skill_state_read_guard();
+
     // Export database to SQL string
     let sql_string = db.export_sql_string_for_sync()?;
     let db_sql = sql_string.into_bytes();
@@ -119,8 +173,13 @@ pub(crate) fn build_local_snapshot(
         )
     })?;
     let skills_zip_path = tmp.path().join(REMOTE_SKILLS_ZIP);
-    zip_skills_ssot(&skills_zip_path)?;
-    let skills_zip = fs::read(&skills_zip_path).map_err(|e| AppError::io(&skills_zip_path, e))?;
+    let config_only = crate::settings::get_skills_external_management();
+    let skills_zip = if config_only {
+        None
+    } else {
+        zip_skills_ssot(&skills_zip_path)?;
+        Some(fs::read(&skills_zip_path).map_err(|e| AppError::io(&skills_zip_path, e))?)
+    };
 
     // Build artifact map and compute hashes
     let mut artifacts = BTreeMap::new();
@@ -131,18 +190,24 @@ pub(crate) fn build_local_snapshot(
             size: db_sql.len() as u64,
         },
     );
-    artifacts.insert(
-        REMOTE_SKILLS_ZIP.to_string(),
-        ArtifactMeta {
-            sha256: sha256_hex(&skills_zip),
-            size: skills_zip.len() as u64,
-        },
-    );
+    if let Some(bytes) = &skills_zip {
+        artifacts.insert(
+            REMOTE_SKILLS_ZIP.to_string(),
+            ArtifactMeta {
+                sha256: sha256_hex(bytes),
+                size: bytes.len() as u64,
+            },
+        );
+    }
 
     let snapshot_id = compute_snapshot_id(&artifacts);
     let manifest = SyncManifest {
         format: PROTOCOL_FORMAT.to_string(),
-        version: PROTOCOL_VERSION,
+        version: if config_only {
+            CONFIG_ONLY_PROTOCOL_VERSION
+        } else {
+            PROTOCOL_VERSION
+        },
         db_compat_version: Some(DB_COMPAT_VERSION),
         device_name: detect_system_device_name().unwrap_or_else(|| "Unknown Device".to_string()),
         created_at: Utc::now().to_rfc3339(),
@@ -197,7 +262,10 @@ pub(crate) fn validate_manifest_compat(
             ),
         ));
     }
-    if manifest.version != PROTOCOL_VERSION {
+    if !matches!(
+        manifest.version,
+        PROTOCOL_VERSION | CONFIG_ONLY_PROTOCOL_VERSION
+    ) {
         return Err(localized(
             "sync.manifest_version_incompatible",
             format!(
@@ -309,7 +377,7 @@ pub(crate) fn verify_artifact(
 pub(crate) fn apply_snapshot(
     db: &crate::database::Database,
     db_sql: &[u8],
-    skills_zip: &[u8],
+    skills_zip: Option<&[u8]>,
 ) -> Result<(), AppError> {
     let sql_str = std::str::from_utf8(db_sql).map_err(|e| {
         localized(
@@ -318,10 +386,18 @@ pub(crate) fn apply_snapshot(
             format!("SQL is not valid UTF-8: {e}"),
         )
     })?;
+    // Replace the filesystem SSOT and its matching database rows atomically
+    // with respect to local install/update/uninstall operations.
+    let _skill_state_guard = skill_state_write_guard();
+    if crate::settings::get_skills_external_management() || skills_zip.is_none() {
+        db.import_config_only_snapshot(sql_str)?;
+        return Ok(());
+    }
+    let _watch_guard = crate::services::skill_watcher::begin_self_write();
     let skills_backup = backup_current_skills()?;
 
     // Replace skills first, then import database; roll back skills on DB failure.
-    restore_skills_zip(skills_zip)?;
+    restore_skills_zip(skills_zip.expect("Skills snapshot checked above"))?;
 
     if let Err(db_err) = db.import_sql_string_for_sync(sql_str) {
         if let Err(rollback_err) = restore_skills_from_backup(&skills_backup) {
@@ -419,6 +495,68 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn config_only_protocol_preserves_explicit_version_boundary() {
+        let mut manifest = manifest_with(
+            PROTOCOL_FORMAT,
+            CONFIG_ONLY_PROTOCOL_VERSION,
+            Some(DB_COMPAT_VERSION),
+        );
+        manifest.artifacts.remove(REMOTE_SKILLS_ZIP);
+        assert!(validate_manifest_compat(&manifest, RemoteLayout::Current).is_ok());
+        assert_ne!(
+            manifest.version, PROTOCOL_VERSION,
+            "legacy clients must reject a config-only snapshot"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn webdav_and_s3_operations_share_one_sync_mutex() {
+        let webdav_lock = crate::services::webdav_sync::sync_mutex();
+        let s3_lock = crate::services::s3_sync::sync_mutex();
+
+        assert!(std::ptr::eq(webdav_lock, s3_lock));
+        let guard = webdav_lock.lock().await;
+        assert!(s3_lock.try_lock().is_err());
+        drop(guard);
+        assert!(s3_lock.try_lock().is_ok());
+    }
+
+    #[test]
+    fn auto_sync_table_filter_covers_durable_skills_v2_state() {
+        for table in [
+            "skills",
+            "skill_repos",
+            "skill_scan_config",
+            "skill_expert_teams",
+            "skill_expert_team_members",
+            "skill_classifications",
+            "skill_expert_team_revisions",
+            "skill_update_policies",
+            "profiles",
+        ] {
+            assert!(
+                should_trigger_auto_sync_for_table(table),
+                "{table} should trigger an automatic snapshot upload"
+            );
+        }
+
+        assert!(should_trigger_auto_sync_for_table("  SKILL_EXPERT_TEAMS  "));
+        for table in [
+            "skill_watch_state",
+            "skill_change_batches",
+            "skill_scan_results",
+            "skill_summary_cache",
+            "proxy_request_logs",
+        ] {
+            assert!(
+                !should_trigger_auto_sync_for_table(table),
+                "{table} should not trigger automatic snapshot upload"
+            );
+        }
+    }
+
     fn artifact(sha256: &str, size: u64) -> ArtifactMeta {
         ArtifactMeta {
             sha256: sha256.to_string(),
@@ -512,7 +650,7 @@ mod tests {
     fn validate_manifest_compat_rejects_wrong_version() {
         let manifest = manifest_with(
             PROTOCOL_FORMAT,
-            PROTOCOL_VERSION + 1,
+            CONFIG_ONLY_PROTOCOL_VERSION + 1,
             Some(DB_COMPAT_VERSION),
         );
         assert!(validate_manifest_compat(&manifest, RemoteLayout::Current).is_err());

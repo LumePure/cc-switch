@@ -415,6 +415,8 @@ export interface Settings {
   currentProviderGemini?: string;
 
   // ===== Skill 同步设置 =====
+  // 由外部工具管理 Skills；仅本机生效，不移动或删除已有技能。
+  skillsExternalManagement?: boolean;
   // Skill 同步方式：auto（默认，优先 symlink）、symlink、copy
   skillSyncMethod?: SkillSyncMethod;
   // Skill 存储位置：cc_switch（默认）或 unified（~/.agents/skills/）

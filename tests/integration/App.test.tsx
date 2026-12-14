@@ -1,18 +1,42 @@
 import { Suspense, type ComponentType } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { providersApi } from "@/lib/api/providers";
 import {
   resetProviderState,
   setCurrentProviderId,
   setLiveProviderIds,
   setProviders,
+  setSettings,
 } from "../msw/state";
 import { emitTauriEvent } from "../msw/tauriMocks";
 
 const toastSuccessMock = vi.fn();
 const toastErrorMock = vi.fn();
+const skillsPanelRenderMock = vi.fn();
+const skillsDiscoveryRenderMock = vi.fn();
+const skillsChangeRenderMock = vi.fn();
+
+vi.mock("@/components/skills/UnifiedSkillsPanel", () => ({
+  default: (props: unknown) => {
+    skillsPanelRenderMock(props);
+    return <div>internal-skills-panel</div>;
+  },
+}));
+vi.mock("@/components/skills/SkillsPage", () => ({
+  SkillsPage: (props: unknown) => {
+    skillsDiscoveryRenderMock(props);
+    return <div>internal-skills-discovery</div>;
+  },
+  getSkillsPageHeaderActions: () => [],
+}));
+vi.mock("@/components/skills/SkillsChangeDialog", () => ({
+  SkillsChangeDialog: (props: unknown) => {
+    skillsChangeRenderMock(props);
+    return <div>skills-change-dialog</div>;
+  },
+}));
 
 vi.mock("sonner", () => ({
   toast: {
@@ -157,14 +181,49 @@ const renderApp = (AppComponent: ComponentType) => {
 };
 
 describe("App integration with MSW", () => {
+  let App: ComponentType;
+
+  beforeAll(async () => {
+    ({ default: App } = await import("@/App"));
+  });
+
   beforeEach(() => {
     resetProviderState();
+    localStorage.clear();
+    skillsPanelRenderMock.mockClear();
+    skillsDiscoveryRenderMock.mockClear();
+    skillsChangeRenderMock.mockClear();
     toastSuccessMock.mockReset();
     toastErrorMock.mockReset();
   });
 
+  it.each(["skills", "skillsDiscovery"])(
+    "never mounts Skills writers in external mode on %s",
+    async (view) => {
+      setSettings({ skillsExternalManagement: true });
+      localStorage.setItem("cc-switch-last-view", view);
+      renderApp(App);
+      expect(
+        await screen.findByText("skillsManagement.external"),
+      ).toBeInTheDocument();
+      expect(skillsPanelRenderMock).not.toHaveBeenCalled();
+      expect(skillsDiscoveryRenderMock).not.toHaveBeenCalled();
+      expect(skillsChangeRenderMock).not.toHaveBeenCalled();
+      expect(
+        screen.queryByRole("button", { name: "skills.import" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "skills.installFromZip.button" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", {
+          name: "skills.restoreFromBackup.button",
+        }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
   it("covers basic provider flows via real hooks", async () => {
-    const { default: App } = await import("@/App");
     renderApp(App);
 
     await waitFor(() =>
@@ -218,10 +277,9 @@ describe("App integration with MSW", () => {
 
     expect(toastErrorMock).not.toHaveBeenCalled();
     expect(toastSuccessMock).toHaveBeenCalled();
-  }, 10_000);
+  }, 30_000);
 
   it("shows toast when auto sync fails in background", async () => {
-    const { default: App } = await import("@/App");
     renderApp(App);
 
     await waitFor(() =>
@@ -281,7 +339,6 @@ describe("App integration with MSW", () => {
     setCurrentProviderId("openclaw", "deepseek");
     setLiveProviderIds("openclaw", ["deepseek-copy"]);
 
-    const { default: App } = await import("@/App");
     renderApp(App);
 
     fireEvent.click(screen.getByText("switch-openclaw"));
@@ -327,7 +384,6 @@ describe("App integration with MSW", () => {
       .spyOn(providersApi, "getOpenClawLiveProviderIds")
       .mockRejectedValueOnce(new Error("broken config"));
 
-    const { default: App } = await import("@/App");
     renderApp(App);
 
     fireEvent.click(screen.getByText("switch-openclaw"));

@@ -79,6 +79,8 @@ import {
 import UnifiedSkillsPanel from "@/components/skills/UnifiedSkillsPanel";
 import { DeepLinkImportDialog } from "@/components/DeepLinkImportDialog";
 import { FirstRunNoticeDialog } from "@/components/FirstRunNoticeDialog";
+import { SkillsChangeDialog } from "@/components/skills/SkillsChangeDialog";
+import { ExternalSkillsNotice } from "@/components/skills/ExternalSkillsNotice";
 import { AgentsPanel } from "@/components/agents/AgentsPanel";
 import { UniversalProviderPanel } from "@/components/universal";
 import { McpIcon } from "@/components/BrandIcons";
@@ -185,6 +187,8 @@ function App() {
   }, [currentView]);
 
   const { data: settingsData } = useSettingsQuery();
+  const skillsExternalManagement =
+    settingsData?.skillsExternalManagement === true;
   const useAppWindowControls =
     isLinux() && (settingsData?.useAppWindowControls ?? false);
   const dragBarHeight = useAppWindowControls ? 32 : DEFAULT_DRAG_BAR_HEIGHT;
@@ -890,6 +894,30 @@ function App() {
   };
 
   const renderContent = () => {
+    // 等本机设置就绪后再挂载技能页面，避免启动时误触发旧管理流程。
+    if (
+      !settingsData &&
+      (currentView === "skills" || currentView === "skillsDiscovery")
+    ) {
+      return (
+        <p className="px-6 text-sm text-muted-foreground">
+          {t("common.loading")}
+        </p>
+      );
+    }
+    if (
+      skillsExternalManagement &&
+      (currentView === "skills" || currentView === "skillsDiscovery")
+    ) {
+      return (
+        <ExternalSkillsNotice
+          onOpenSettings={() => {
+            setSettingsDefaultTab("general");
+            setCurrentView("settings");
+          }}
+        />
+      );
+    }
     const content = (() => {
       switch (currentView) {
         case "settings":
@@ -1313,81 +1341,85 @@ function App() {
                     </Button>
                   </>
                 )}
-                {currentView === "skills" && (
-                  <>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() =>
-                        unifiedSkillsPanelRef.current?.openRestoreFromBackup()
-                      }
-                      className="hover:bg-black/5 dark:hover:bg-white/5"
-                    >
-                      <History className="w-4 h-4 mr-2" />
-                      {t("skills.restoreFromBackup.button")}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() =>
-                        unifiedSkillsPanelRef.current?.openInstallFromZip()
-                      }
-                      className="hover:bg-black/5 dark:hover:bg-white/5"
-                    >
-                      <FolderArchive className="w-4 h-4 mr-2" />
-                      {t("skills.installFromZip.button")}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() =>
-                        unifiedSkillsPanelRef.current?.openImport()
-                      }
-                      className="relative hover:bg-black/5 dark:hover:bg-white/5"
-                      title={
-                        hasUnmanagedSkills
-                          ? t("skills.unmanagedAvailable")
-                          : undefined
-                      }
-                    >
-                      <Download className="w-4 h-4 mr-2" />
-                      {t("skills.import")}
-                      {hasUnmanagedSkills && (
-                        <span
-                          className="absolute top-1 right-1 h-2 w-2 rounded-full bg-green-500"
-                          aria-hidden="true"
-                        />
+                {currentView === "skills" &&
+                  settingsData &&
+                  !skillsExternalManagement && (
+                    <>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() =>
+                          unifiedSkillsPanelRef.current?.openRestoreFromBackup()
+                        }
+                        className="hover:bg-black/5 dark:hover:bg-white/5"
+                      >
+                        <History className="w-4 h-4 mr-2" />
+                        {t("skills.restoreFromBackup.button")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() =>
+                          unifiedSkillsPanelRef.current?.openInstallFromZip()
+                        }
+                        className="hover:bg-black/5 dark:hover:bg-white/5"
+                      >
+                        <FolderArchive className="w-4 h-4 mr-2" />
+                        {t("skills.installFromZip.button")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() =>
+                          unifiedSkillsPanelRef.current?.openImport()
+                        }
+                        className="relative hover:bg-black/5 dark:hover:bg-white/5"
+                        title={
+                          hasUnmanagedSkills
+                            ? t("skills.unmanagedAvailable")
+                            : undefined
+                        }
+                      >
+                        <Download className="w-4 h-4 mr-2" />
+                        {t("skills.import")}
+                        {hasUnmanagedSkills && (
+                          <span
+                            className="absolute top-1 right-1 h-2 w-2 rounded-full bg-green-500"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={handleOpenSkillsDiscovery}
+                        className="hover:bg-black/5 dark:hover:bg-white/5"
+                      >
+                        <Search className="w-4 h-4 mr-2" />
+                        {t("skills.discover")}
+                      </Button>
+                    </>
+                  )}
+                {currentView === "skillsDiscovery" &&
+                  settingsData &&
+                  !skillsExternalManagement && (
+                    <>
+                      {getSkillsPageHeaderActions(skillsDiscoverySource).map(
+                        ({ key, labelKey, Icon, execute }) => (
+                          <Button
+                            key={key}
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => execute(skillsPageRef.current)}
+                            className="hover:bg-black/5 dark:hover:bg-white/5"
+                          >
+                            <Icon className="w-4 h-4 mr-2" />
+                            {t(labelKey)}
+                          </Button>
+                        ),
                       )}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={handleOpenSkillsDiscovery}
-                      className="hover:bg-black/5 dark:hover:bg-white/5"
-                    >
-                      <Search className="w-4 h-4 mr-2" />
-                      {t("skills.discover")}
-                    </Button>
-                  </>
-                )}
-                {currentView === "skillsDiscovery" && (
-                  <>
-                    {getSkillsPageHeaderActions(skillsDiscoverySource).map(
-                      ({ key, labelKey, Icon, execute }) => (
-                        <Button
-                          key={key}
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => execute(skillsPageRef.current)}
-                          className="hover:bg-black/5 dark:hover:bg-white/5"
-                        >
-                          <Icon className="w-4 h-4 mr-2" />
-                          {t(labelKey)}
-                        </Button>
-                      ),
-                    )}
-                  </>
-                )}
+                    </>
+                  )}
                 {currentView === "providers" && (
                   <>
                     <AppSwitcher
@@ -1658,7 +1690,15 @@ function App() {
         onCancel={() => setLaunchDashboardOpen(false)}
       />
 
-      <DeepLinkImportDialog />
+      <DeepLinkImportDialog
+        skillsExternalManagement={!settingsData || skillsExternalManagement}
+      />
+      {settingsData && !skillsExternalManagement && (
+        <SkillsChangeDialog
+          enabled={settingsData?.firstRunNoticeConfirmed === true}
+          onOpenSkills={() => setCurrentView("skills")}
+        />
+      )}
       <FirstRunNoticeDialog />
     </div>
   );

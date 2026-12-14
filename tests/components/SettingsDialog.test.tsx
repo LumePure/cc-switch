@@ -190,6 +190,10 @@ vi.mock("@/components/settings/ThemeSettings", () => ({
   ThemeSettings: () => <div>theme-settings</div>,
 }));
 
+vi.mock("@/components/settings/ExpertTeamLlmSettings", () => ({
+  ExpertTeamLlmSettings: () => <div>expert-team-llm-settings</div>,
+}));
+
 vi.mock("@/components/settings/WindowSettings", () => ({
   WindowSettings: ({ onChange }: any) => (
     <button onClick={() => onChange({ minimizeToTrayOnClose: false })}>
@@ -286,6 +290,64 @@ describe("SettingsPage Component", () => {
     expect(document.querySelector(".animate-spin")).toBeInTheDocument();
   });
 
+  it("saves external Skills ownership immediately and hides internal management", async () => {
+    const view = renderSettingsPage();
+    const toggle = screen.getByRole("switch", {
+      name: "skillsManagement.toggle",
+    });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(settingsMock.autoSaveSettings).toHaveBeenCalledWith({
+        skillsExternalManagement: true,
+      }),
+    );
+
+    settingsMock.settings = {
+      ...settingsMock.settings,
+      skillsExternalManagement: true,
+    };
+    view.rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <SettingsPage open onOpenChange={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.getByRole("switch", { name: "skillsManagement.toggle" }),
+    ).toBeChecked();
+    expect(screen.getByText("skillsManagement.external")).toBeInTheDocument();
+    expect(
+      screen.queryByText("expert-team-llm-settings"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("settings.skillSync.title"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("settings.skillStorage.title"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("window-settings")).toBeInTheDocument();
+  });
+
+  it("rolls back ownership when saving fails", async () => {
+    settingsMock.settings.skillsExternalManagement = false;
+    settingsMock.autoSaveSettings.mockRejectedValueOnce(
+      new Error("write failed"),
+    );
+    renderSettingsPage();
+    fireEvent.click(
+      screen.getByRole("switch", { name: "skillsManagement.toggle" }),
+    );
+    await waitFor(() =>
+      expect(settingsMock.updateSettings).toHaveBeenLastCalledWith({
+        skillsExternalManagement: false,
+      }),
+    );
+    expect(toastErrorMock).toHaveBeenCalled();
+    expect(
+      screen.getByRole("switch", { name: "skillsManagement.toggle" }),
+    ).not.toBeDisabled();
+  });
+
   it("should reset import/export status when dialog transitions to open", () => {
     const client = new QueryClient({
       defaultOptions: {
@@ -320,6 +382,7 @@ describe("SettingsPage Component", () => {
 
     expect(screen.getByText("language:zh")).toBeInTheDocument();
     expect(screen.getByText("theme-settings")).toBeInTheDocument();
+    expect(screen.getByText("expert-team-llm-settings")).toBeInTheDocument();
 
     fireEvent.click(screen.getByText("change-language"));
     expect(settingsMock.updateSettings).toHaveBeenCalledWith({

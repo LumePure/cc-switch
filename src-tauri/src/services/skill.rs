@@ -11,14 +11,51 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::timeout;
 
 use crate::app_config::{AppType, InstalledSkill, SkillApps, UnmanagedSkill};
 use crate::config::get_app_config_dir;
-use crate::database::Database;
+use crate::database::{Database, SkillExpertTeamMemberRecord, SkillExpertTeamRecord};
 use crate::error::format_skill_error;
+use crate::services::skill_update::{self, SkillUpdateAnalysis, SkillUpdatePolicy};
+
+// ========== Skills state coordination ==========
+
+/// Coordinates the database `skills` state with the filesystem SSOT.
+///
+/// The guard is deliberately synchronous and short-lived. Network downloads
+/// happen before acquiring it, so an async task never holds a non-Send guard
+/// across `.await`.
+fn skill_state_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
+}
+
+pub(crate) fn skill_state_read_guard() -> RwLockReadGuard<'static, ()> {
+    skill_state_lock().read().unwrap_or_else(|poisoned| {
+        log::warn!("Skills state read lock was poisoned; recovering protected state");
+        poisoned.into_inner()
+    })
+}
+
+pub(crate) fn skill_state_write_guard() -> RwLockWriteGuard<'static, ()> {
+    skill_state_lock().write().unwrap_or_else(|poisoned| {
+        log::warn!("Skills state write lock was poisoned; recovering protected state");
+        poisoned.into_inner()
+    })
+}
+
+/// Call under a Skills state guard whenever a persistent mutation follows.
+pub(crate) fn ensure_internal_skill_management() -> Result<()> {
+    if crate::settings::get_skills_external_management() {
+        return Err(anyhow!(
+            "Skills are managed by an external tool; CC Switch Skills writes are disabled"
+        ));
+    }
+    Ok(())
+}
 
 // ========== 数据结构 ==========
 
@@ -184,6 +221,9 @@ pub struct SkillUpdateInfo {
     pub current_hash: Option<String>,
     /// 远程最新哈希
     pub remote_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<SkillUpdateAnalysis>,
+    pub policy: SkillUpdatePolicy,
 }
 
 /// Skill 存储位置迁移结果
@@ -336,6 +376,17 @@ struct LockRepoInfo {
     branch: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SkillSourceInfo {
+    pub directory: String,
+    pub source_key: String,
+    pub owner: String,
+    pub repo: String,
+    pub branch: Option<String>,
+    pub skill_path: Option<String>,
+}
+
 fn normalize_optional_branch(branch: Option<String>) -> Option<String> {
     branch.and_then(|b| {
         let trimmed = b.trim();
@@ -451,6 +502,26 @@ fn parse_agents_lock() -> HashMap<String, LockRepoInfo> {
     parsed
 }
 
+pub(crate) fn read_agents_skill_sources() -> HashMap<String, SkillSourceInfo> {
+    parse_agents_lock()
+        .into_iter()
+        .map(|(directory, info)| {
+            let source_key = format!("github:{}/{}", info.owner, info.repo);
+            (
+                directory.clone(),
+                SkillSourceInfo {
+                    directory,
+                    source_key,
+                    owner: info.owner,
+                    repo: info.repo,
+                    branch: info.branch,
+                    skill_path: info.skill_path,
+                },
+            )
+        })
+        .collect()
+}
+
 // ========== SkillService ==========
 
 pub struct SkillService;
@@ -514,14 +585,13 @@ impl SkillService {
                 crate::config::get_home_dir().join(".agents").join("skills")
             }
         };
-        fs::create_dir_all(&dir)?;
+        // Resolving a path must not create directories during read-only UI queries.
         Ok(dir)
     }
 
     /// 获取 Skill 卸载备份目录（~/.cc-switch/skill-backups/）
     fn get_backup_dir() -> Result<PathBuf> {
         let dir = get_app_config_dir().join("skill-backups");
-        fs::create_dir_all(&dir)?;
         Ok(dir)
     }
 
@@ -592,6 +662,54 @@ impl SkillService {
         Ok(skills.into_values().collect())
     }
 
+    /// Reuse an existing installation or reject a directory owned by another repo.
+    /// The caller must hold the Skills write guard.
+    fn reuse_existing_install(
+        db: &Arc<Database>,
+        skill: &DiscoverableSkill,
+        install_name: &str,
+        current_app: &AppType,
+    ) -> Result<Option<InstalledSkill>> {
+        let existing_skills = db.get_all_installed_skills()?;
+        for existing in existing_skills.values() {
+            if !existing.directory.eq_ignore_ascii_case(install_name) {
+                continue;
+            }
+
+            let same_repo = existing.repo_owner.as_deref() == Some(&skill.repo_owner)
+                && existing.repo_name.as_deref() == Some(&skill.repo_name);
+            if same_repo {
+                let mut updated = existing.clone();
+                updated.apps.set_enabled_for(current_app, true);
+                db.save_skill(&updated)?;
+                Self::sync_to_app_dir_unlocked(&updated.directory, current_app)?;
+                return Ok(Some(updated));
+            }
+
+            return Err(anyhow!(format_skill_error(
+                "SKILL_DIRECTORY_CONFLICT",
+                &[
+                    ("directory", install_name),
+                    (
+                        "existing_repo",
+                        &format!(
+                            "{}/{}",
+                            existing.repo_owner.as_deref().unwrap_or("unknown"),
+                            existing.repo_name.as_deref().unwrap_or("unknown")
+                        )
+                    ),
+                    (
+                        "new_repo",
+                        &format!("{}/{}", skill.repo_owner, skill.repo_name)
+                    ),
+                ],
+                Some("uninstallFirst"),
+            )));
+        }
+
+        Ok(None)
+    }
+
     /// 安装 Skill
     ///
     /// 流程：
@@ -626,53 +744,25 @@ impl SkillService {
                 ))
             })?;
 
-        // 检查数据库中是否已有同名 directory 的 skill（来自其他仓库）
-        let existing_skills = db.get_all_installed_skills()?;
-        for existing in existing_skills.values() {
-            if existing.directory.eq_ignore_ascii_case(&install_name) {
-                // 检查是否来自同一仓库
-                let same_repo = existing.repo_owner.as_deref() == Some(&skill.repo_owner)
-                    && existing.repo_name.as_deref() == Some(&skill.repo_name);
-                if same_repo {
-                    // 同一仓库的同名 skill，返回现有记录（可能需要更新启用状态）
-                    let mut updated = existing.clone();
-                    updated.apps.set_enabled_for(current_app, true);
-                    db.save_skill(&updated)?;
-                    Self::sync_to_app_dir(&updated.directory, current_app)?;
-                    log::info!(
-                        "Skill {} 已存在，更新 {:?} 启用状态",
-                        updated.name,
-                        current_app
-                    );
-                    return Ok(updated);
-                } else {
-                    // 不同仓库的同名 skill，报错
-                    return Err(anyhow!(format_skill_error(
-                        "SKILL_DIRECTORY_CONFLICT",
-                        &[
-                            ("directory", &install_name),
-                            (
-                                "existing_repo",
-                                &format!(
-                                    "{}/{}",
-                                    existing.repo_owner.as_deref().unwrap_or("unknown"),
-                                    existing.repo_name.as_deref().unwrap_or("unknown")
-                                )
-                            ),
-                            (
-                                "new_repo",
-                                &format!("{}/{}", skill.repo_owner, skill.repo_name)
-                            ),
-                        ],
-                        Some("uninstallFirst"),
-                    )));
-                }
+        // Fast path is protected so the database row and app projection are
+        // indivisible from a concurrent import/uninstall operation.
+        {
+            let _state_guard = skill_state_write_guard();
+            crate::services::skill::ensure_internal_skill_management()?;
+            if let Some(existing) =
+                Self::reuse_existing_install(db, skill, &install_name, current_app)?
+            {
+                return Ok(existing);
             }
         }
 
         let dest = ssot_dir.join(&install_name);
 
         let mut repo_branch = skill.repo_branch.clone();
+        // 真实解析出的源目录推导文档路径。skills.sh 的 directory 只保证是
+        // 末级 Skill 名称，嵌套目录不能从它还原。
+        let mut resolved_doc_path: Option<String> = None;
+        let mut downloaded_source: Option<(tempfile::TempDir, PathBuf)> = None;
 
         // 如果已存在则跳过下载
         if !dest.exists() {
@@ -703,7 +793,7 @@ impl SkillService {
             let temp_dir = temp_guard.path();
             repo_branch = used_branch;
 
-            // 复制到 SSOT
+            // 解析源目录；文件复制延后到下载完成后的状态临界区。
             let source =
                 Self::resolve_skill_source_dir(temp_dir, &skill.directory).ok_or_else(|| {
                     let missing = temp_dir.join(&source_rel).display().to_string();
@@ -732,7 +822,9 @@ impl SkillService {
                 )));
             }
 
-            Self::copy_dir_recursive(&canonical_source, &dest)?;
+            resolved_doc_path = Self::doc_path_for_source(&canonical_temp, &canonical_source);
+
+            downloaded_source = Some((temp_guard, canonical_source));
 
             // 使用实际下载成功的分支，避免 readme_url / repo_branch 与真实分支不一致。
             if repo_branch != skill.repo_branch {
@@ -746,21 +838,31 @@ impl SkillService {
             }
         }
 
-        let doc_path = skill
-            .readme_url
-            .as_deref()
-            .and_then(Self::extract_doc_path_from_url)
-            .map(|path| {
-                if path.ends_with("/SKILL.md") || path == "SKILL.md" {
-                    path
-                } else {
-                    format!("{}/SKILL.md", path.trim_end_matches('/'))
-                }
-            })
-            .unwrap_or_else(|| format!("{}/SKILL.md", skill.directory.trim_end_matches('/')));
+        let doc_path = Self::choose_doc_path(
+            resolved_doc_path,
+            skill.readme_url.as_deref(),
+            &skill.directory,
+        );
 
         let readme_url =
             Self::build_skill_doc_url(&skill.repo_owner, &skill.repo_name, &repo_branch, &doc_path);
+
+        // Re-check after the network download. Another operation may have
+        // installed/uninstalled the same directory while the lock was released.
+        let _state_guard = skill_state_write_guard();
+        crate::services::skill::ensure_internal_skill_management()?;
+        if let Some(existing) = Self::reuse_existing_install(db, skill, &install_name, current_app)?
+        {
+            return Ok(existing);
+        }
+        if !dest.exists() {
+            let source = downloaded_source
+                .as_ref()
+                .map(|(_, source)| source)
+                .ok_or_else(|| anyhow!("Skill directory changed during install; please retry"))?;
+            let _watch_guard = crate::services::skill_watcher::begin_self_write();
+            Self::copy_dir_recursive(source, &dest)?;
+        }
 
         // 创建 InstalledSkill 记录
         // 计算内容哈希
@@ -792,7 +894,7 @@ impl SkillService {
         db.save_skill(&installed_skill)?;
 
         // 同步到当前应用目录
-        Self::sync_to_app_dir(&install_name, current_app)?;
+        Self::sync_to_app_dir_unlocked(&install_name, current_app)?;
 
         log::info!(
             "Skill {} 安装成功，已启用 {:?}",
@@ -810,6 +912,9 @@ impl SkillService {
     /// 2. 从 SSOT 删除
     /// 3. 从数据库删除
     pub fn uninstall(db: &Arc<Database>, id: &str) -> Result<SkillUninstallResult> {
+        let _state_guard = skill_state_write_guard();
+        crate::services::skill::ensure_internal_skill_management()?;
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
         // 获取 skill 信息
         let skill = db
             .get_installed_skill(id)?
@@ -830,7 +935,7 @@ impl SkillService {
 
                 // 从所有应用目录删除
                 for app in AppType::all() {
-                    let _ = Self::remove_from_app(&directory, &app);
+                    let _ = Self::remove_from_app_unlocked(&directory, &app);
                 }
 
                 // 从 SSOT 删除
@@ -919,24 +1024,105 @@ impl SkillService {
     /// 仅检查有 repo_owner 的 Skill（本地 Skill 跳过），
     /// 按仓库分组下载，避免重复下载同一仓库。
     pub async fn check_updates(&self, db: &Arc<Database>) -> Result<Vec<SkillUpdateInfo>> {
+        ensure_internal_skill_management()?;
         let skills = db.get_all_installed_skills()?;
         let mut updates = Vec::new();
 
+        // 聚合 Skill 的目录不在上游仓库中，必须先按专家团重建远端聚合内容，
+        // 再与本地 catalog 哈希比较；否则普通路径会永远找不到同名目录。
+        let mut upstream_teams: HashMap<
+            String,
+            (SkillExpertTeamRecord, Vec<SkillExpertTeamMemberRecord>),
+        > = HashMap::new();
+        for team in db.get_active_skill_expert_teams()? {
+            if team.kind != "upstream"
+                || team.upstream_key.is_none()
+                || team.projection_directory.is_none()
+            {
+                continue;
+            }
+            let members = db.get_skill_expert_team_members(&team.id)?;
+            if !members.is_empty() {
+                if let Some(directory) = team.projection_directory.clone() {
+                    upstream_teams.insert(directory, (team, members));
+                }
+            }
+        }
+
         // 按 (owner, name, branch) 分组
-        let mut repo_groups: HashMap<(String, String, String), Vec<InstalledSkill>> =
-            HashMap::new();
+        let mut repo_groups: HashMap<
+            (String, String, String),
+            Vec<(InstalledSkill, SkillUpdatePolicy)>,
+        > = HashMap::new();
 
         for skill in skills.into_values() {
-            let (owner, name, branch) =
+            let policy = skill_update::get_policy(db, &skill.id)?;
+            if skill.id.starts_with("expert:") {
+                if let Some((team, members)) = upstream_teams.get(&skill.directory) {
+                    let remote_hash = match timeout(
+                        std::time::Duration::from_secs(60),
+                        crate::services::skill_expert::remote_aggregate_hash(
+                            self, &skill, team, members,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(hash)) => hash,
+                        Ok(Err(error)) => {
+                            log::warn!("检查专家团 {} 的上游更新失败: {error:#}", skill.directory);
+                            continue;
+                        }
+                        Err(_) => {
+                            log::warn!("检查专家团 {} 的上游更新超时", skill.directory);
+                            continue;
+                        }
+                    };
+                    let _state_guard = skill_state_read_guard();
+                    ensure_internal_skill_management()?;
+                    let local_hash = match &skill.content_hash {
+                        Some(hash) => Some(hash.clone()),
+                        None => Self::require_valid_directory(&skill.directory)
+                            .ok()
+                            .and_then(|directory| {
+                                let path = Self::get_ssot_dir().ok()?.join(directory);
+                                let hash = Self::compute_dir_hash(&path).ok()?;
+                                let _ = db.update_skill_hash(&skill.id, &hash, 0);
+                                Some(hash)
+                            }),
+                    };
+                    if policy.mode == "ignore"
+                        && policy.ignored_hash.as_deref() == Some(remote_hash.as_str())
+                    {
+                        continue;
+                    }
+                    if local_hash.as_deref() != Some(&remote_hash) {
+                        updates.push(SkillUpdateInfo {
+                            id: skill.id.clone(),
+                            name: skill.name.clone(),
+                            current_hash: local_hash,
+                            remote_hash,
+                            analysis: None,
+                            policy,
+                        });
+                    }
+                    continue;
+                }
+            }
+            let (owner, name, mut branch) =
                 match (&skill.repo_owner, &skill.repo_name, &skill.repo_branch) {
                     (Some(o), Some(n), Some(b)) => (o.clone(), n.clone(), b.clone()),
                     (Some(o), Some(n), None) => (o.clone(), n.clone(), "main".to_string()),
                     _ => continue,
                 };
+            if policy.mode == "pinned" {
+                if let Some(pinned_ref) = &policy.pinned_ref {
+                    branch = pinned_ref.clone();
+                }
+            }
             repo_groups
                 .entry((owner, name, branch))
                 .or_default()
-                .push(skill);
+                .push((skill, policy));
         }
 
         let ssot_dir = Self::get_ssot_dir()?;
@@ -972,7 +1158,12 @@ impl SkillService {
             let mut remote_skills: Vec<DiscoverableSkill> = Vec::new();
             let _ = self.scan_dir_recursive(temp_dir, temp_dir, &repo, &mut remote_skills);
 
-            for skill in group_skills {
+            // Remote I/O is complete. Read the local snapshot under the Skills
+            // state lock so hash backfills cannot race with a mutation.
+            let _state_guard = skill_state_read_guard();
+            ensure_internal_skill_management()?;
+
+            for (skill, policy) in group_skills {
                 // 在远程仓库中找到匹配的 Skill 目录
                 let remote_match = remote_skills.iter().find(|rs| {
                     // 匹配方式：安装名称的最后一段
@@ -997,39 +1188,36 @@ impl SkillService {
                     }
                 };
 
-                // 本地哈希：优先数据库，否则实时计算
-                let local_hash = match &skill.content_hash {
-                    Some(h) => Some(h.clone()),
-                    // 脏 directory 会让 compute_dir_hash 递归遍历任意目录，
-                    // 且哈希结果经「有无更新」的界面状态泄露少量信息。
-                    None => match Self::require_valid_directory(&skill.directory) {
-                        Err(err) => {
-                            log::warn!("跳过非法 directory 的哈希计算: {err}");
-                            None
+                let local_hash = match Self::local_hash_for_update_check(
+                    &ssot_dir,
+                    &skill.directory,
+                    skill.content_hash.as_deref(),
+                ) {
+                    Some((hash, freshly_computed)) => {
+                        if freshly_computed {
+                            let _ = db.update_skill_hash(&skill.id, &hash, 0);
                         }
-                        Ok(directory) => {
-                            let local_dir = ssot_dir.join(&directory);
-                            if local_dir.exists() {
-                                match Self::compute_dir_hash(&local_dir) {
-                                    Ok(h) => {
-                                        let _ = db.update_skill_hash(&skill.id, &h, 0);
-                                        Some(h)
-                                    }
-                                    Err(_) => None,
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                    },
+                        Some(hash)
+                    }
+                    None => None,
                 };
 
                 if local_hash.as_deref() != Some(&remote_hash) {
+                    if policy.mode == "ignore"
+                        && policy.ignored_hash.as_deref() == Some(remote_hash.as_str())
+                    {
+                        continue;
+                    }
+                    let local_dir = ssot_dir.join(&skill.directory);
+                    let analysis =
+                        skill_update::analyze(&skill.directory, &local_dir, &remote_skill_dir);
                     updates.push(SkillUpdateInfo {
                         id: skill.id.clone(),
                         name: skill.name.clone(),
                         current_hash: local_hash,
                         remote_hash,
+                        analysis: Some(analysis),
+                        policy: policy.clone(),
                     });
                 }
             }
@@ -1038,8 +1226,55 @@ impl SkillService {
         Ok(updates)
     }
 
+    /// Persist update metadata without replacing the authoritative app flags.
+    fn persist_updated_skill_metadata(
+        db: &Arc<Database>,
+        updated_metadata: &InstalledSkill,
+    ) -> Result<InstalledSkill> {
+        if !db.update_skill_metadata(updated_metadata)? {
+            return Err(anyhow!(
+                "Skill no longer installed: {}",
+                updated_metadata.id
+            ));
+        }
+        db.get_installed_skill(&updated_metadata.id)?
+            .ok_or_else(|| anyhow!("Skill no longer installed: {}", updated_metadata.id))
+    }
+
+    /// 判定检查更新时应使用的本地哈希。
+    ///
+    /// 必须先确认 SSOT 目录存在，再信任数据库缓存。恢复数据库备份但没有
+    /// 同步文件时，缓存仍可能存在；此时返回 None，才能让更新流程重建 Skill。
+    fn local_hash_for_update_check(
+        ssot_dir: &Path,
+        raw_directory: &str,
+        cached_hash: Option<&str>,
+    ) -> Option<(String, bool)> {
+        let directory = match Self::require_valid_directory(raw_directory) {
+            Ok(directory) => directory,
+            Err(error) => {
+                log::warn!("Skill directory 非法，跳过本地目录检查: {error}");
+                return cached_hash.map(|hash| (hash.to_string(), false));
+            }
+        };
+
+        let local_dir = ssot_dir.join(&directory);
+        if !local_dir.exists() {
+            return None;
+        }
+
+        if let Some(hash) = cached_hash {
+            return Some((hash.to_string(), false));
+        }
+
+        Self::compute_dir_hash(&local_dir)
+            .ok()
+            .map(|hash| (hash, true))
+    }
+
     /// 更新单个 Skill（重新下载并替换本地文件）
     pub async fn update_skill(&self, db: &Arc<Database>, skill_id: &str) -> Result<InstalledSkill> {
+        ensure_internal_skill_management()?;
         let skill = db
             .get_installed_skill(skill_id)?
             .ok_or_else(|| anyhow!("Skill not found: {skill_id}"))?;
@@ -1049,7 +1284,12 @@ impl SkillService {
         // （把远端仓库内容写到任意路径）。校验必须在这三者之前。
         Self::require_valid_directory(&skill.directory)?;
 
-        let (owner, name, branch) = match (&skill.repo_owner, &skill.repo_name) {
+        if skill.id.starts_with("expert:") {
+            return crate::services::skill_expert::update_upstream_skill(self, db, &skill).await;
+        }
+
+        let policy = skill_update::get_policy(db, skill_id)?;
+        let (owner, name, mut branch) = match (&skill.repo_owner, &skill.repo_name) {
             (Some(o), Some(n)) => (
                 o.clone(),
                 n.clone(),
@@ -1060,6 +1300,11 @@ impl SkillService {
             ),
             _ => return Err(anyhow!("Cannot update local skill: {skill_id}")),
         };
+        if policy.mode == "pinned" {
+            if let Some(pinned_ref) = policy.pinned_ref {
+                branch = pinned_ref;
+            }
+        }
 
         let repo = SkillRepo {
             owner: owner.clone(),
@@ -1113,6 +1358,27 @@ impl SkillService {
                 ))
             })?;
 
+        // 下载和扫描在锁外完成；从这里开始需要把 DB generation、SSOT 替换和
+        // 应用投影作为一个不可交错的本地状态变更处理。
+        let _state_guard = skill_state_write_guard();
+        crate::services::skill::ensure_internal_skill_management()?;
+        let current_skill = db
+            .get_installed_skill(&skill.id)?
+            .ok_or_else(|| anyhow!("Skill no longer installed: {}", skill.id))?;
+        if current_skill.directory != skill.directory
+            || current_skill.repo_owner != skill.repo_owner
+            || current_skill.repo_name != skill.repo_name
+            || current_skill.repo_branch != skill.repo_branch
+            || current_skill.installed_at != skill.installed_at
+        {
+            return Err(anyhow!("Skill changed during update: {}", skill.id));
+        }
+        let skill = current_skill;
+
+        // 网络下载已完成，之后才抑制 watcher，避免下载期间发生的外部 CLI
+        // 安装被误并入 CC Switch 自写基线。
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
+
         // 备份旧文件
         let _ = Self::create_uninstall_backup(&skill);
 
@@ -1129,14 +1395,19 @@ impl SkillService {
         let (new_name, new_description) = Self::read_skill_name_desc(&skill_md, &skill.directory);
 
         // 更新 readme_url
-        let doc_path = skill
-            .readme_url
-            .as_deref()
-            .and_then(Self::extract_doc_path_from_url)
-            .unwrap_or_else(|| format!("{}/SKILL.md", skill.directory.trim_end_matches('/')));
+        let resolved_doc_path = temp_dir.canonicalize().ok().and_then(|canonical_temp| {
+            source.canonicalize().ok().and_then(|canonical_source| {
+                Self::doc_path_for_source(&canonical_temp, &canonical_source)
+            })
+        });
+        let doc_path = Self::choose_doc_path(
+            resolved_doc_path,
+            skill.readme_url.as_deref(),
+            &skill.directory,
+        );
         let readme_url = Self::build_skill_doc_url(&owner, &name, &used_branch, &doc_path);
 
-        let updated_skill = InstalledSkill {
+        let updated_metadata = InstalledSkill {
             id: skill.id.clone(),
             name: new_name,
             description: new_description,
@@ -1151,11 +1422,17 @@ impl SkillService {
             updated_at: chrono::Utc::now().timestamp(),
         };
 
-        db.save_skill(&updated_skill)?;
+        let updated_skill = Self::persist_updated_skill_metadata(db, &updated_metadata)?;
+        crate::services::skill_classification::mark_unclassified_unlocked(
+            db,
+            "skill",
+            &updated_skill.directory,
+            updated_skill.content_hash.as_deref(),
+        )?;
 
         // 同步到所有已启用的应用目录
         for app in updated_skill.apps.enabled_apps() {
-            if let Err(e) = Self::sync_to_app_dir(&updated_skill.directory, &app) {
+            if let Err(e) = Self::sync_to_app_dir_unlocked(&updated_skill.directory, &app) {
                 log::warn!("同步更新后的 skill 到 {:?} 失败: {e}", app);
             }
         }
@@ -1166,6 +1443,8 @@ impl SkillService {
 
     /// 为缺少 content_hash 的已安装 Skill 补算哈希
     pub fn backfill_content_hashes(db: &Arc<Database>) -> Result<usize> {
+        let _state_guard = skill_state_write_guard();
+        crate::services::skill::ensure_internal_skill_management()?;
         let skills = db.get_all_installed_skills()?;
         let ssot_dir = Self::get_ssot_dir()?;
         let mut count = 0;
@@ -1206,6 +1485,9 @@ impl SkillService {
         db: &Arc<Database>,
         target: SkillStorageLocation,
     ) -> Result<MigrationResult> {
+        let _state_guard = skill_state_write_guard();
+        crate::services::skill::ensure_internal_skill_management()?;
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
         let current = crate::settings::get_skill_storage_location();
         if current == target {
             return Ok(MigrationResult {
@@ -1278,7 +1560,7 @@ impl SkillService {
 
         // 4. 刷新所有应用目录的 symlink（指向新 SSOT）
         for app in AppType::all() {
-            let _ = Self::sync_to_app(db, &app);
+            let _ = Self::sync_to_app_unlocked(db, &app);
         }
 
         log::info!(
@@ -1293,6 +1575,9 @@ impl SkillService {
 
     pub fn list_backups() -> Result<Vec<SkillBackupEntry>> {
         let backup_dir = Self::get_backup_dir()?;
+        if !backup_dir.exists() {
+            return Ok(Vec::new());
+        }
         let mut entries = Vec::new();
 
         for entry in fs::read_dir(&backup_dir)? {
@@ -1326,6 +1611,8 @@ impl SkillService {
     }
 
     pub fn delete_backup(backup_id: &str) -> Result<()> {
+        let _state_guard = skill_state_write_guard();
+        ensure_internal_skill_management()?;
         let backup_path = Self::backup_path_for_id(backup_id)?;
         let metadata = fs::symlink_metadata(&backup_path)
             .with_context(|| format!("failed to access {}", backup_path.display()))?;
@@ -1349,6 +1636,9 @@ impl SkillService {
         backup_id: &str,
         current_app: &AppType,
     ) -> Result<InstalledSkill> {
+        let _state_guard = skill_state_write_guard();
+        crate::services::skill::ensure_internal_skill_management()?;
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
         let backup_path = Self::backup_path_for_id(backup_id)?;
         let metadata = Self::read_backup_metadata(&backup_path)?;
         let backup_skill_dir = backup_path.join("skill");
@@ -1403,7 +1693,8 @@ impl SkillService {
         }
 
         if !restored_skill.apps.is_empty() {
-            if let Err(err) = Self::sync_to_app_dir(&restored_skill.directory, current_app) {
+            if let Err(err) = Self::sync_to_app_dir_unlocked(&restored_skill.directory, current_app)
+            {
                 let _ = db.delete_skill(&restored_skill.id);
                 let _ = fs::remove_dir_all(&restore_path);
                 return Err(err);
@@ -1424,6 +1715,9 @@ impl SkillService {
     /// 启用：复制到应用目录
     /// 禁用：从应用目录删除
     pub fn toggle_app(db: &Arc<Database>, id: &str, app: &AppType, enabled: bool) -> Result<()> {
+        let _state_guard = skill_state_write_guard();
+        crate::services::skill::ensure_internal_skill_management()?;
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
         // 获取当前 skill
         let mut skill = db
             .get_installed_skill(id)?
@@ -1434,9 +1728,9 @@ impl SkillService {
 
         // 同步文件
         if enabled {
-            Self::sync_to_app_dir(&skill.directory, app)?;
+            Self::sync_to_app_dir_unlocked(&skill.directory, app)?;
         } else {
-            Self::remove_from_app(&skill.directory, app)?;
+            Self::remove_from_app_unlocked(&skill.directory, app)?;
         }
 
         // 更新数据库
@@ -1451,6 +1745,7 @@ impl SkillService {
     ///
     /// 扫描各应用目录，找出未被 CC Switch 管理的 Skills
     pub fn scan_unmanaged(db: &Arc<Database>) -> Result<Vec<UnmanagedSkill>> {
+        let _state_guard = skill_state_read_guard();
         let managed_skills = db.get_all_installed_skills()?;
         let managed_dirs: HashSet<String> = managed_skills
             .values()
@@ -1517,6 +1812,9 @@ impl SkillService {
         db: &Arc<Database>,
         imports: Vec<ImportSkillSelection>,
     ) -> Result<Vec<InstalledSkill>> {
+        let _state_guard = skill_state_write_guard();
+        crate::services::skill::ensure_internal_skill_management()?;
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
         let ssot_dir = Self::get_ssot_dir()?;
         let agents_lock = parse_agents_lock();
         let mut imported = Vec::new();
@@ -1662,9 +1960,18 @@ impl SkillService {
     /// - Symlink: 仅使用 symlink
     /// - Copy: 仅使用文件复制
     pub fn sync_to_app_dir(directory: &str, app: &AppType) -> Result<()> {
+        let _state_guard = skill_state_read_guard();
+        ensure_internal_skill_management()?;
+        Self::sync_to_app_dir_unlocked(directory, app)
+    }
+
+    /// Caller holds the Skills state guard.
+    pub(crate) fn sync_to_app_dir_unlocked(directory: &str, app: &AppType) -> Result<()> {
+        ensure_internal_skill_management()?;
         if matches!(app, AppType::ClaudeDesktop) {
             return Ok(());
         }
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
 
         // directory 可能来自被污染的 DB 行（如同步导入的远端快照），join 前必须校验。
         let directory = Self::require_valid_directory(directory)?;
@@ -1837,9 +2144,18 @@ impl SkillService {
 
     /// 从应用目录删除 Skill（支持 symlink 和真实目录）
     pub fn remove_from_app(directory: &str, app: &AppType) -> Result<()> {
+        let _state_guard = skill_state_read_guard();
+        ensure_internal_skill_management()?;
+        Self::remove_from_app_unlocked(directory, app)
+    }
+
+    /// Caller holds the Skills state guard.
+    pub(crate) fn remove_from_app_unlocked(directory: &str, app: &AppType) -> Result<()> {
+        ensure_internal_skill_management()?;
         if matches!(app, AppType::ClaudeDesktop) {
             return Ok(());
         }
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
 
         // directory 可能来自被污染的 DB 行（如同步导入的远端快照），
         // 这里执行的是删除操作，join 前必须校验，防止任意目录删除。
@@ -1858,9 +2174,19 @@ impl SkillService {
 
     /// 同步所有已启用的 Skills 到指定应用
     pub fn sync_to_app(db: &Arc<Database>, app: &AppType) -> Result<()> {
+        let _state_guard = skill_state_read_guard();
+        if crate::settings::get_skills_external_management() {
+            return Ok(());
+        }
+        Self::sync_to_app_unlocked(db, app)
+    }
+
+    /// Caller must hold the Skills state read or write guard.
+    fn sync_to_app_unlocked(db: &Arc<Database>, app: &AppType) -> Result<()> {
         if matches!(app, AppType::ClaudeDesktop) {
             return Ok(());
         }
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
 
         let skills = db.get_all_installed_skills()?;
         let ssot_dir = Self::get_ssot_dir()?;
@@ -1899,7 +2225,7 @@ impl SkillService {
                 // 逐条容错而非 `?` 传播：本函数在切换供应商时被调用，一条脏
                 // directory（存量点开头目录、或同步导入灌进来的行）不得让整个
                 // 应用的 skill 同步全部失效。
-                if let Err(err) = Self::sync_to_app_dir(&skill.directory, app) {
+                if let Err(err) = Self::sync_to_app_dir_unlocked(&skill.directory, app) {
                     log::warn!(
                         "同步 skill {} 到 {app:?} 失败，跳过该条: {err}",
                         skill.directory
@@ -2038,7 +2364,7 @@ impl SkillService {
     }
 
     /// 递归扫描目录查找 SKILL.md
-    fn scan_dir_recursive(
+    pub(crate) fn scan_dir_recursive(
         &self,
         current_dir: &Path,
         base_dir: &Path,
@@ -2378,32 +2704,65 @@ impl SkillService {
     /// 1. `skills/foo` 这类直接相对路径；
     /// 2. 仅持有安装名 `foo`，需要在仓库中递归查找真实目录；
     /// 3. 仓库根目录本身就是 skill，此时回退到解压根目录。
-    fn resolve_skill_source_dir(root: &Path, raw_directory: &str) -> Option<PathBuf> {
+    pub(crate) fn resolve_skill_source_dir(root: &Path, raw_directory: &str) -> Option<PathBuf> {
         let source_rel = Self::sanitize_skill_source_path(raw_directory)?;
         let direct = root.join(&source_rel);
-        if direct.is_dir() {
+        if direct.is_dir() && direct.join("SKILL.md").is_file() {
             return Some(direct);
         }
 
-        let target_name = source_rel.file_name()?.to_string_lossy().to_string();
-        if let Some(found) = Self::find_skill_dir_by_name(root, &target_name) {
+        let install_name = source_rel.file_name()?.to_string_lossy().to_string();
+        if let Some(found) = Self::find_skill_dir_by_name(root, &install_name) {
             log::info!(
                 "Skill directory '{}' not found at direct path, using fallback: {}",
-                target_name,
+                install_name,
                 found.display()
             );
             return Some(found);
         }
 
-        if root.is_dir() && root.join("SKILL.md").exists() {
+        if root.join("SKILL.md").is_file() {
             log::info!(
                 "Skill directory '{}' not found, but SKILL.md exists at root, using repo root",
-                target_name,
+                install_name,
             );
             return Some(root.to_path_buf());
         }
 
         None
+    }
+
+    /// 从真实解析出的源目录推导仓库内 SKILL.md 路径。
+    fn doc_path_for_source(repo_root: &Path, source: &Path) -> Option<String> {
+        let relative = source.strip_prefix(repo_root).ok()?;
+        let mut parts: Vec<String> = relative
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => Some(part.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        parts.push("SKILL.md".to_string());
+        Some(parts.join("/"))
+    }
+
+    /// 选择仓库文档路径：真实解析结果优先，旧 readme_url 次之，最后按 directory
+    /// 兜底。这样既修复嵌套 Skill，也兼容历史数据库记录。
+    fn choose_doc_path(
+        resolved_source_doc_path: Option<String>,
+        readme_url: Option<&str>,
+        directory: &str,
+    ) -> String {
+        if let Some(path) = resolved_source_doc_path {
+            return path;
+        }
+        if let Some(path) = readme_url.and_then(Self::extract_doc_path_from_url) {
+            if path.ends_with("/SKILL.md") || path == "SKILL.md" {
+                return path;
+            }
+            return format!("{}/SKILL.md", path.trim_end_matches('/'));
+        }
+        format!("{}/SKILL.md", directory.trim_end_matches('/'))
     }
 
     /// 去重技能列表（基于完整 key，不同仓库的同名 skill 分开显示）
@@ -2427,7 +2786,10 @@ impl SkillService {
     /// 这里是仓库坐标进入 URL 的**唯一收敛点**——`fetch_repo_skills`、`install`、
     /// `check_updates`、`update_skill` 四条路径都经过它，而 `skill_repos` / `skills`
     /// 两张表都会被同步导入的远端快照整表覆盖，入库校验管不住它们。所以主防线放这里。
-    async fn download_repo(&self, repo: &SkillRepo) -> Result<(tempfile::TempDir, String)> {
+    pub(crate) async fn download_repo(
+        &self,
+        repo: &SkillRepo,
+    ) -> Result<(tempfile::TempDir, String)> {
         Self::validate_repo_ref(&repo.owner, &repo.name, &repo.branch)?;
 
         // 守卫全程持有，成功后连同目录一起交给调用方（见 `extract_local_zip` 的说明）。
@@ -2993,6 +3355,9 @@ impl SkillService {
             )));
         }
 
+        let _state_guard = skill_state_write_guard();
+        crate::services::skill::ensure_internal_skill_management()?;
+        let _watch_guard = crate::services::skill_watcher::begin_self_write();
         let ssot_dir = Self::get_ssot_dir()?;
         let mut installed = Vec::new();
         let existing_skills = db.get_all_installed_skills()?;
@@ -3101,7 +3466,7 @@ impl SkillService {
             db.save_skill(&skill)?;
 
             // 同步到当前应用目录
-            Self::sync_to_app_dir(&install_name, current_app)?;
+            Self::sync_to_app_dir_unlocked(&install_name, current_app)?;
 
             log::info!(
                 "Skill {} installed from ZIP, enabled for {:?}",
@@ -3251,6 +3616,8 @@ impl SkillService {
 
     /// 添加仓库
     pub fn add_repo(&self, store: &mut SkillStore, repo: SkillRepo) -> Result<()> {
+        let _state_guard = skill_state_write_guard();
+        ensure_internal_skill_management()?;
         if let Some(pos) = store
             .repos
             .iter()
@@ -3266,6 +3633,8 @@ impl SkillService {
 
     /// 删除仓库
     pub fn remove_repo(&self, store: &mut SkillStore, owner: String, name: String) -> Result<()> {
+        let _state_guard = skill_state_write_guard();
+        ensure_internal_skill_management()?;
         store
             .repos
             .retain(|r| !(r.owner == owner && r.name == name));
@@ -3435,6 +3804,9 @@ fn save_repos_from_lock(
 
 /// 首次启动迁移：扫描应用目录，重建数据库
 pub fn migrate_skills_to_ssot(db: &Arc<Database>) -> Result<usize> {
+    let _state_guard = skill_state_write_guard();
+    crate::services::skill::ensure_internal_skill_management()?;
+    let _watch_guard = crate::services::skill_watcher::begin_self_write();
     let ssot_dir = SkillService::get_ssot_dir()?;
     let agents_lock = parse_agents_lock();
     let snapshot: Vec<LegacySkillMigrationRow> =
@@ -4142,6 +4514,75 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn external_management_preserves_skills_and_rejects_writes() {
+        let temp = tempdir().expect("tempdir");
+        let _home = TestHomeGuard::set(temp.path());
+        struct SettingsGuard(crate::settings::AppSettings);
+        impl Drop for SettingsGuard {
+            fn drop(&mut self) {
+                crate::settings::update_settings(self.0.clone()).expect("restore test settings");
+            }
+        }
+        let previous = crate::settings::get_settings();
+        let _settings = SettingsGuard(previous.clone());
+        let mut external = previous;
+        external.skills_external_management = true;
+        external.skill_storage_location = SkillStorageLocation::CcSwitch;
+        crate::settings::update_settings(external.clone()).expect("enable external mode");
+
+        let db = Arc::new(Database::memory().expect("memory database"));
+        let installed = poisoned_skill("local:kept", "kept");
+        db.save_skill(&installed).expect("seed existing metadata");
+        let source = SkillService::get_ssot_dir().expect("resolve SSOT");
+        assert!(
+            !source.exists(),
+            "resolving a Skills path must be read-only"
+        );
+        write_skill(&source.join("kept"), "kept");
+        let original = fs::read(source.join("kept/SKILL.md")).expect("read original");
+        let app_dir = SkillService::get_app_skills_dir(&AppType::Claude).expect("app dir");
+
+        assert!(SkillService::uninstall(&db, &installed.id).is_err());
+        assert!(SkillService::toggle_app(&db, &installed.id, &AppType::Claude, true).is_err());
+        assert!(SkillService::migrate_storage(&db, SkillStorageLocation::Unified).is_err());
+        assert!(SkillService::import_from_apps(&db, vec![]).is_err());
+        assert!(SkillService::restore_from_backup(&db, "missing", &AppType::Claude).is_err());
+        assert!(SkillService::delete_backup("missing").is_err());
+        assert!(SkillService::sync_to_app_dir("kept", &AppType::Claude).is_err());
+        assert!(SkillService::remove_from_app("kept", &AppType::Claude).is_err());
+        assert!(crate::services::skill_expert::archive_virtual(&db, "missing").is_err());
+        assert!(crate::services::skill_classification::mark_unclassified(
+            &db,
+            "skill",
+            "kept",
+            Some("changed")
+        )
+        .is_err());
+        let policy = crate::services::skill_update::get_policy(&db, &installed.id).unwrap();
+        assert!(crate::services::skill_update::save_policy(&db, policy).is_err());
+        SkillService::sync_to_app(&db, &AppType::Claude).expect("automatic projection skips");
+        assert!(!app_dir.exists());
+        assert_eq!(fs::read(source.join("kept/SKILL.md")).unwrap(), original);
+        assert_eq!(
+            db.get_installed_skill(&installed.id).unwrap().unwrap().apps,
+            installed.apps
+        );
+        crate::settings::reload_settings().expect("reload saved local mode");
+        assert!(crate::settings::get_skills_external_management());
+
+        external.skills_external_management = false;
+        crate::settings::update_settings(external).expect("return to internal mode");
+        assert!(
+            !app_dir.exists(),
+            "switching modes alone must not project stale data"
+        );
+        SkillService::toggle_app(&db, &installed.id, &AppType::Claude, true)
+            .expect("internal management remains available");
+        assert!(app_dir.join("kept/SKILL.md").is_file());
+    }
+
     fn poisoned_skill(id: &str, directory: &str) -> InstalledSkill {
         InstalledSkill {
             id: id.to_string(),
@@ -4157,6 +4598,46 @@ mod tests {
             content_hash: None,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn persist_updated_skill_metadata_uses_authoritative_apps() {
+        let db = Arc::new(Database::memory().expect("memory db"));
+        let mut installed = poisoned_skill("owner/repo:skill", "skill");
+        installed.installed_at = 1;
+        installed.apps = SkillApps::only(&AppType::Claude);
+        db.save_skill(&installed).expect("seed skill");
+
+        let authoritative_apps = SkillApps::only(&AppType::Codex);
+        db.update_skill_apps(&installed.id, &authoritative_apps)
+            .expect("toggle apps during download");
+
+        let mut stale_download = installed.clone();
+        stale_download.name = "updated".to_string();
+        stale_download.content_hash = Some("new-hash".to_string());
+        stale_download.updated_at = 42;
+        let persisted = SkillService::persist_updated_skill_metadata(&db, &stale_download)
+            .expect("persist update metadata");
+
+        assert_eq!(persisted.name, "updated");
+        assert_eq!(persisted.apps, authoritative_apps);
+    }
+
+    #[test]
+    fn persist_updated_skill_metadata_does_not_restore_uninstalled_skill() {
+        let db = Arc::new(Database::memory().expect("memory db"));
+        let mut installed = poisoned_skill("owner/repo:skill", "skill");
+        installed.installed_at = 1;
+        db.save_skill(&installed).expect("seed skill");
+        assert!(db.delete_skill(&installed.id).expect("uninstall skill"));
+
+        let error = SkillService::persist_updated_skill_metadata(&db, &installed)
+            .expect_err("stale update must not recreate an uninstalled Skill");
+        assert!(error.to_string().contains("Skill no longer installed"));
+        assert!(db
+            .get_installed_skill(&installed.id)
+            .expect("query skill")
+            .is_none());
     }
 
     #[test]
@@ -4288,6 +4769,8 @@ mod tests {
 
         let temp = tempdir().expect("tempdir");
         let _guard = TestHomeGuard::set(temp.path());
+        crate::settings::set_skill_storage_location(SkillStorageLocation::CcSwitch)
+            .expect("set isolated source storage location");
 
         // migrate_storage 会 fs::rename / remove_dir_all，脏 directory 能把
         // SSOT 之外的任意目录搬走或删掉。
@@ -4430,6 +4913,122 @@ mod tests {
             .expect("install name should fall back to the matching discovered skill directory");
 
         assert_eq!(resolved, nested);
+    }
+
+    #[test]
+    fn resolve_skill_source_dir_ignores_same_name_wrapper_without_skill_md() {
+        let temp = tempdir().expect("tempdir");
+        let wrapper = temp.path().join("ast-grep");
+        fs::create_dir_all(wrapper.join(".claude-plugin")).expect("create wrapper");
+        fs::write(
+            wrapper.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"ast-grep"}"#,
+        )
+        .expect("write plugin metadata");
+        let real_skill = wrapper.join("skills").join("ast-grep");
+        write_skill(&real_skill, "ast-grep");
+
+        let resolved = SkillService::resolve_skill_source_dir(temp.path(), "ast-grep")
+            .expect("inner Skill directory should be selected");
+
+        assert_eq!(resolved, real_skill);
+    }
+
+    #[test]
+    fn resolve_skill_source_dir_rejects_empty_wrapper_without_skill_md() {
+        let temp = tempdir().expect("tempdir");
+        let wrapper = temp.path().join("ast-grep");
+        fs::create_dir_all(wrapper.join(".claude-plugin")).expect("create wrapper");
+        fs::write(
+            wrapper.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"ast-grep"}"#,
+        )
+        .expect("write plugin metadata");
+
+        assert!(
+            SkillService::resolve_skill_source_dir(temp.path(), "ast-grep").is_none(),
+            "a wrapper without SKILL.md must not be installed as a Skill"
+        );
+    }
+
+    #[test]
+    fn doc_path_helpers_preserve_nested_skill_locations() {
+        let temp = tempdir().expect("tempdir");
+        let nested = temp
+            .path()
+            .join("skills")
+            .join("category")
+            .join("nested-skill");
+        fs::create_dir_all(&nested).expect("create nested Skill directory");
+
+        assert_eq!(
+            SkillService::doc_path_for_source(temp.path(), &nested),
+            Some("skills/category/nested-skill/SKILL.md".to_string())
+        );
+        assert_eq!(
+            SkillService::choose_doc_path(
+                Some("skills/category/nested-skill/SKILL.md".to_string()),
+                Some("https://github.com/o/r"),
+                "nested-skill",
+            ),
+            "skills/category/nested-skill/SKILL.md"
+        );
+        assert_eq!(
+            SkillService::choose_doc_path(
+                None,
+                Some("https://github.com/o/r/tree/main/skills/foo"),
+                "foo",
+            ),
+            "skills/foo/SKILL.md"
+        );
+    }
+
+    #[test]
+    fn local_hash_for_update_check_does_not_trust_missing_ssot_directory() {
+        let ssot = tempdir().expect("tempdir");
+
+        assert_eq!(
+            SkillService::local_hash_for_update_check(ssot.path(), "my-skill", Some("cached")),
+            None
+        );
+    }
+
+    #[test]
+    fn local_hash_for_update_check_uses_cache_only_after_directory_exists() {
+        let ssot = tempdir().expect("tempdir");
+        fs::create_dir(ssot.path().join("my-skill")).expect("create Skill directory");
+
+        assert_eq!(
+            SkillService::local_hash_for_update_check(ssot.path(), "my-skill", Some("cached")),
+            Some(("cached".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn local_hash_for_update_check_computes_hash_without_cache() {
+        let ssot = tempdir().expect("tempdir");
+        let skill_dir = ssot.path().join("my-skill");
+        write_skill(&skill_dir, "My Skill");
+        let expected = SkillService::compute_dir_hash(&skill_dir).expect("compute hash");
+
+        assert_eq!(
+            SkillService::local_hash_for_update_check(ssot.path(), "my-skill", None),
+            Some((expected, true))
+        );
+    }
+
+    #[test]
+    fn local_hash_for_update_check_keeps_cache_for_invalid_directory() {
+        let ssot = tempdir().expect("tempdir");
+
+        assert_eq!(
+            SkillService::local_hash_for_update_check(ssot.path(), "../evil", Some("cached")),
+            Some(("cached".to_string(), false))
+        );
+        assert_eq!(
+            SkillService::local_hash_for_update_check(ssot.path(), "../evil", None),
+            None
+        );
     }
 
     #[test]

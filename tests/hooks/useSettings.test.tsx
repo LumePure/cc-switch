@@ -136,6 +136,25 @@ const createMetadataMock = (overrides: Record<string, unknown> = {}) => ({
 });
 
 describe("useSettings hook", () => {
+  it("preserves external Skills ownership through unrelated and full saves", async () => {
+    settingsFormMock.settings.skillsExternalManagement = true;
+    const { result } = renderHook(() => useSettings());
+    await act(async () => {
+      await result.current.autoSaveSettings({ language: "en" });
+    });
+    expect(mutateAsyncMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        skillsExternalManagement: true,
+        language: "en",
+      }),
+    );
+    await act(async () => {
+      await result.current.saveSettings();
+    });
+    expect(mutateAsyncMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ skillsExternalManagement: true }),
+    );
+  });
   beforeEach(() => {
     mutateAsyncMock.mockReset();
     useSettingsQueryMock.mockReset();
@@ -420,7 +439,9 @@ describe("useSettings hook", () => {
     });
 
     // 修复生效：读的是缓存实时值 true，payload=false，差异触发 clear_claude_config
-    expect(applyClaudePluginConfigMock).toHaveBeenCalledWith({ official: true });
+    expect(applyClaudePluginConfigMock).toHaveBeenCalledWith({
+      official: true,
+    });
     expect(syncCurrentProvidersLiveMock).toHaveBeenCalled();
   });
 

@@ -4,8 +4,6 @@
 //! primitives in [`super::s3`]. Artifact set: `db.sql` + `skills.zip`.
 
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::sync::OnceLock;
 
 use chrono::Utc;
 use serde_json::Value;
@@ -14,6 +12,7 @@ use crate::error::AppError;
 use crate::services::s3::{self, S3Credentials};
 use crate::settings::{update_s3_sync_status, S3SyncSettings, WebDavSyncStatus};
 
+pub(crate) use super::sync_protocol::run_with_sync_lock;
 use super::sync_protocol::{
     apply_snapshot, build_local_snapshot, localized, persist_sync_success_best_effort, sha256_hex,
     validate_artifact_size_limit, validate_manifest_compat, verify_artifact, ArtifactMeta,
@@ -21,19 +20,8 @@ use super::sync_protocol::{
     PROTOCOL_VERSION, REMOTE_DB_SQL, REMOTE_MANIFEST, REMOTE_SKILLS_ZIP,
 };
 
-// ─── Sync lock ───────────────────────────────────────────────
-
 pub fn sync_mutex() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-pub async fn run_with_sync_lock<T, Fut>(operation: Fut) -> Result<T, AppError>
-where
-    Fut: Future<Output = Result<T, AppError>>,
-{
-    let _guard = sync_mutex().lock().await;
-    operation.await
+    super::sync_protocol::sync_mutex()
 }
 
 // ─── Public API ──────────────────────────────────────────────
@@ -59,8 +47,10 @@ pub async fn upload(
     let db_key = s3_key(settings, REMOTE_DB_SQL);
     s3::put_object(&creds, &db_key, snapshot.db_sql, "application/sql").await?;
 
-    let skills_key = s3_key(settings, REMOTE_SKILLS_ZIP);
-    s3::put_object(&creds, &skills_key, snapshot.skills_zip, "application/zip").await?;
+    if let Some(bytes) = snapshot.skills_zip {
+        let skills_key = s3_key(settings, REMOTE_SKILLS_ZIP);
+        s3::put_object(&creds, &skills_key, bytes, "application/zip").await?;
+    }
 
     let manifest_key = s3_key(settings, REMOTE_MANIFEST);
     s3::put_object(
@@ -118,11 +108,14 @@ pub async fn download(
 
     // Download and verify artifacts
     let db_sql = download_and_verify(settings, &creds, REMOTE_DB_SQL, &manifest.artifacts).await?;
-    let skills_zip =
-        download_and_verify(settings, &creds, REMOTE_SKILLS_ZIP, &manifest.artifacts).await?;
+    let skills_zip = if manifest.version == PROTOCOL_VERSION {
+        Some(download_and_verify(settings, &creds, REMOTE_SKILLS_ZIP, &manifest.artifacts).await?)
+    } else {
+        None
+    };
 
     // Apply snapshot
-    apply_snapshot(db, &db_sql, &skills_zip)?;
+    apply_snapshot(db, &db_sql, skills_zip.as_deref())?;
 
     let manifest_hash = sha256_hex(&manifest_bytes);
     let _persisted =

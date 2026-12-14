@@ -323,6 +323,15 @@ impl Database {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        // 20. Skills filesystem change batches (v17).
+        Self::create_skill_change_tables(conn)?;
+
+        // 21. Skills LLM scan and expert teams (v18).
+        Self::create_skill_scan_and_expert_tables(conn)?;
+
+        // 22. Skills classification, governance history, and update policies (v21).
+        Self::create_skill_classification_tables(conn)?;
+
         // 修复跑过未发布开发版的库：current 标记曾是全局 key，现按应用分组
         // （随 v12 定稿为 current_profile_id_<scope>，不单独 bump 版本）
         if conn
@@ -510,6 +519,31 @@ impl Database {
                         log::info!("迁移数据库从 v15 到 v16（重建 Codex 会话用量）");
                         Self::migrate_v15_to_v16(conn)?;
                         Self::set_user_version(conn, 16)?;
+                    }
+                    16 => {
+                        log::info!("迁移数据库从 v16 到 v17（Skills 文件变化批次）");
+                        Self::migrate_v16_to_v17(conn)?;
+                        Self::set_user_version(conn, 17)?;
+                    }
+                    17 => {
+                        log::info!("迁移数据库从 v17 到 v18（Skills 扫描与专家团）");
+                        Self::migrate_v17_to_v18(conn)?;
+                        Self::set_user_version(conn, 18)?;
+                    }
+                    18 => {
+                        log::info!("迁移数据库从 v18 到 v19（专家团分类）");
+                        Self::migrate_v18_to_v19(conn)?;
+                        Self::set_user_version(conn, 19)?;
+                    }
+                    19 => {
+                        log::info!("迁移数据库从 v19 到 v20（飞书分类统一为办公套件）");
+                        Self::migrate_v19_to_v20(conn)?;
+                        Self::set_user_version(conn, 20)?;
+                    }
+                    20 => {
+                        log::info!("迁移数据库从 v20 到 v21（Skills 两阶段分类与治理元数据）");
+                        Self::migrate_v20_to_v21(conn)?;
+                        Self::set_user_version(conn, 21)?;
                     }
                     _ => {
                         return Err(AppError::Database(format!(
@@ -1521,6 +1555,312 @@ impl Database {
     fn migrate_v15_to_v16(conn: &Connection) -> Result<(), AppError> {
         let codex_dir = crate::codex_config::get_codex_config_dir();
         crate::services::session_usage_codex::reset_codex_usage_on_conn(conn, &codex_dir)
+    }
+
+    /// v16 -> v17: persist Skills watcher baselines and quiet-period batches.
+    fn migrate_v16_to_v17(conn: &Connection) -> Result<(), AppError> {
+        Self::create_skill_change_tables(conn)
+    }
+
+    fn create_skill_change_tables(conn: &Connection) -> Result<(), AppError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS skill_watch_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                snapshot_json TEXT NOT NULL,
+                snapshot_hash TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS skill_change_batches (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL CHECK (status IN (
+                    'collecting', 'ready', 'scanning', 'review',
+                    'applied', 'dismissed', 'failed'
+                )),
+                before_snapshot_json TEXT NOT NULL,
+                before_hash TEXT NOT NULL,
+                after_snapshot_json TEXT,
+                after_hash TEXT,
+                latest_fingerprint TEXT NOT NULL,
+                changes_json TEXT NOT NULL DEFAULT '[]',
+                first_event_at INTEGER NOT NULL,
+                last_event_at INTEGER NOT NULL,
+                ready_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_skill_change_batches_status_ready
+             ON skill_change_batches(status, ready_at, created_at);",
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// v17 -> v18: add LLM scan configuration/results and expert-team metadata.
+    fn migrate_v17_to_v18(conn: &Connection) -> Result<(), AppError> {
+        Self::create_skill_scan_and_expert_tables(conn)
+    }
+
+    /// v18 -> v19: persist CC Switch-only expert-team categories.
+    fn migrate_v18_to_v19(conn: &Connection) -> Result<(), AppError> {
+        Self::add_column_if_missing(
+            conn,
+            "skill_expert_teams",
+            "categories_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        // Existing teams were created before categories existed. Keep them visible
+        // and make their fallback explicit instead of returning an empty filter.
+        conn.execute(
+            "UPDATE skill_expert_teams
+             SET categories_json = '[\"other\"]'
+             WHERE categories_json IS NULL OR trim(categories_json) = '' OR categories_json = '[]'",
+            [],
+        )
+        .map_err(|e| AppError::Database(format!("初始化专家团分类失败: {e}")))?;
+        Ok(())
+    }
+
+    /// v19 -> v20: categories describe capability domains, not individual vendors.
+    fn migrate_v19_to_v20(conn: &Connection) -> Result<(), AppError> {
+        conn.execute(
+            "UPDATE skill_expert_teams
+             SET categories_json = replace(
+                 categories_json,
+                 '\"feishu\"',
+                 '\"office-suite\"'
+             )
+             WHERE categories_json LIKE '%\"feishu\"%'",
+            [],
+        )
+        .map_err(|e| AppError::Database(format!("迁移专家团办公套件分类失败: {e}")))?;
+
+        if Self::table_exists(conn, "skill_scan_results")? {
+            conn.execute(
+                "UPDATE skill_scan_results
+                 SET result_json = replace(
+                     result_json,
+                     '\"feishu\"',
+                     '\"office-suite\"'
+                 )
+                 WHERE result_json LIKE '%\"feishu\"%'",
+                [],
+            )
+            .map_err(|e| AppError::Database(format!("迁移待审核办公套件分类失败: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// v20 -> v21: classification becomes a separate, versioned stage.
+    fn migrate_v20_to_v21(conn: &Connection) -> Result<(), AppError> {
+        Self::create_skill_classification_tables(conn)?;
+        // Released databases already have this table, while some development
+        // snapshots only persisted the team table. Startup table creation
+        // repairs the latter before migrations; keep the migration itself
+        // tolerant so isolated upgrades and recovery tools remain usable.
+        if Self::table_exists(conn, "skill_expert_team_members")? {
+            Self::add_column_if_missing(
+                conn,
+                "skill_expert_team_members",
+                "capabilities_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            )?;
+        }
+
+        let mut statement = conn
+            .prepare("SELECT id, categories_json, updated_at FROM skill_expert_teams")
+            .map_err(|error| AppError::Database(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|error| AppError::Database(error.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| AppError::Database(error.to_string()))?;
+        drop(statement);
+
+        for (team_id, categories_json, updated_at) in rows {
+            let mut categories = serde_json::from_str::<Vec<String>>(&categories_json)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|category| category != "other")
+                .collect::<Vec<_>>();
+            let primary_category = categories.first().cloned();
+            let secondary_categories = if categories.len() > 1 {
+                categories.split_off(1)
+            } else {
+                Vec::new()
+            };
+            let classified = primary_category.is_some();
+            conn.execute(
+                "INSERT OR IGNORE INTO skill_classifications (
+                    entity_kind, entity_id, primary_category, secondary_categories_json,
+                    platform_tags_json, capability_tags_json, status, source, confidence,
+                    reason, locked, taxonomy_version, classified_at, updated_at
+                 ) VALUES ('expert_team', ?1, ?2, ?3, '[]', '[]', ?4, ?5, ?6, ?7, 0, 2, ?8, ?9)",
+                rusqlite::params![
+                    team_id,
+                    primary_category,
+                    serde_json::to_string(&secondary_categories)
+                        .map_err(|error| AppError::Database(error.to_string()))?,
+                    if classified {
+                        "classified"
+                    } else {
+                        "unclassified"
+                    },
+                    if classified { "rule" } else { "none" },
+                    classified.then_some(1.0_f64),
+                    classified.then_some("migrated from the legacy expert-team category list"),
+                    classified.then_some(updated_at),
+                    updated_at,
+                ],
+            )
+            .map_err(|error| AppError::Database(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn create_skill_classification_tables(conn: &Connection) -> Result<(), AppError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS skill_classifications (
+                entity_kind TEXT NOT NULL CHECK (entity_kind IN ('skill', 'expert_team')),
+                entity_id TEXT NOT NULL,
+                primary_category TEXT,
+                secondary_categories_json TEXT NOT NULL DEFAULT '[]',
+                platform_tags_json TEXT NOT NULL DEFAULT '[]',
+                capability_tags_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'unclassified'
+                    CHECK (status IN ('unclassified', 'classified', 'stale')),
+                source TEXT NOT NULL DEFAULT 'none'
+                    CHECK (source IN ('none', 'ai', 'manual', 'rule')),
+                confidence REAL,
+                reason TEXT,
+                locked BOOLEAN NOT NULL DEFAULT 0,
+                taxonomy_version INTEGER NOT NULL DEFAULT 2,
+                content_hash TEXT,
+                classified_at INTEGER,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (entity_kind, entity_id)
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_skill_classifications_status
+             ON skill_classifications(entity_kind, status, primary_category);
+
+             CREATE TABLE IF NOT EXISTS skill_summary_cache (
+                content_hash TEXT NOT NULL,
+                prompt_version INTEGER NOT NULL,
+                model_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                capabilities_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (content_hash, prompt_version, model_key)
+             );
+
+             CREATE TABLE IF NOT EXISTS skill_expert_team_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                team_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                snapshot_json TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(team_id, revision)
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_skill_expert_team_revisions_team
+             ON skill_expert_team_revisions(team_id, revision DESC);
+
+             CREATE TABLE IF NOT EXISTS skill_update_policies (
+                skill_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL DEFAULT 'review'
+                    CHECK (mode IN ('review', 'auto', 'pinned', 'ignore')),
+                pinned_ref TEXT,
+                ignored_hash TEXT,
+                trusted BOOLEAN NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+             );",
+        )
+        .map_err(|error| AppError::Database(error.to_string()))?;
+        Ok(())
+    }
+
+    fn create_skill_scan_and_expert_tables(conn: &Connection) -> Result<(), AppError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS skill_scan_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled BOOLEAN NOT NULL DEFAULT 0,
+                app_type TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                protocol TEXT NOT NULL CHECK (protocol IN ('openai_chat')),
+                input_price_per_million TEXT,
+                updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS skill_scan_results (
+                batch_id TEXT PRIMARY KEY,
+                provider_app_type TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                request_manifest_json TEXT NOT NULL,
+                manifest_hash TEXT NOT NULL,
+                input_chars INTEGER NOT NULL,
+                estimated_input_tokens INTEGER NOT NULL,
+                estimated_input_cost TEXT,
+                result_json TEXT,
+                error TEXT,
+                started_at INTEGER NOT NULL,
+                completed_at INTEGER,
+                FOREIGN KEY (batch_id) REFERENCES skill_change_batches(id) ON DELETE CASCADE
+             );
+
+             CREATE TABLE IF NOT EXISTS skill_expert_teams (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                categories_json TEXT NOT NULL DEFAULT '[]',
+                kind TEXT NOT NULL CHECK (kind IN ('upstream', 'virtual')),
+                upstream_key TEXT,
+                projection_directory TEXT,
+                status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_expert_teams_upstream
+             ON skill_expert_teams(upstream_key)
+             WHERE kind = 'upstream' AND upstream_key IS NOT NULL;
+
+             CREATE TABLE IF NOT EXISTS skill_expert_team_members (
+                team_id TEXT NOT NULL,
+                skill_directory TEXT NOT NULL,
+                skill_name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                source_key TEXT,
+                source_owner TEXT,
+                source_repo TEXT,
+                source_branch TEXT,
+                source_skill_path TEXT,
+                instruction_path TEXT,
+                capabilities_json TEXT NOT NULL DEFAULT '[]',
+                sort_index INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (team_id, skill_directory),
+                FOREIGN KEY (team_id) REFERENCES skill_expert_teams(id) ON DELETE CASCADE
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_skill_expert_team_members_directory
+             ON skill_expert_team_members(skill_directory);",
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
     }
 
     /// 插入默认模型定价数据
@@ -3222,7 +3562,7 @@ mod tests {
 
         Database::apply_schema_migrations_on_conn(&conn)?;
 
-        assert_eq!(Database::get_user_version(&conn)?, 16);
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
         let counts: (i64, i64, i64, i64) = conn.query_row(
             "SELECT
                 (SELECT COUNT(*) FROM proxy_request_logs WHERE data_source = 'codex_session'),
@@ -3233,6 +3573,236 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         assert_eq!(counts, (0, 1, 0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_v16_to_v17_adds_skill_change_batch_tables() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        Database::set_user_version(&conn, 16)?;
+
+        Database::apply_schema_migrations_on_conn(&conn)?;
+
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        assert!(Database::table_exists(&conn, "skill_watch_state")?);
+        assert!(Database::table_exists(&conn, "skill_change_batches")?);
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_v17_to_v18_adds_skill_scan_and_expert_tables() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        Database::set_user_version(&conn, 17)?;
+
+        Database::apply_schema_migrations_on_conn(&conn)?;
+
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        for table in [
+            "skill_scan_config",
+            "skill_scan_results",
+            "skill_expert_teams",
+            "skill_expert_team_members",
+        ] {
+            assert!(Database::table_exists(&conn, table)?, "missing {table}");
+        }
+        assert!(Database::has_column(
+            &conn,
+            "skill_expert_teams",
+            "categories_json"
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_v18_to_v19_adds_expert_team_categories() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        Database::set_user_version(&conn, 18)?;
+        conn.execute_batch(
+            "CREATE TABLE skill_expert_teams (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                upstream_key TEXT,
+                projection_directory TEXT,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO skill_expert_teams
+                (id, name, description, kind, status, created_at, updated_at)
+            VALUES ('team-1', 'Team', 'Description', 'virtual', 'active', 1, 1);",
+        )?;
+
+        Database::apply_schema_migrations_on_conn(&conn)?;
+
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        assert!(Database::has_column(
+            &conn,
+            "skill_expert_teams",
+            "categories_json"
+        )?);
+        let categories: String = conn.query_row(
+            "SELECT categories_json FROM skill_expert_teams WHERE id = 'team-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(categories, "[\"other\"]");
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_v19_to_v20_renames_feishu_category_to_office_suite() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        Database::set_user_version(&conn, 19)?;
+        conn.execute_batch(
+            "CREATE TABLE skill_expert_teams (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                categories_json TEXT NOT NULL DEFAULT '[]',
+                kind TEXT NOT NULL,
+                upstream_key TEXT,
+                projection_directory TEXT,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO skill_expert_teams
+                (id, name, description, categories_json, kind, status, created_at, updated_at)
+            VALUES (
+                'team-1',
+                'Feishu',
+                'Office capabilities',
+                '[\"feishu\",\"operations\"]',
+                'upstream',
+                'active',
+                1,
+                1
+            );
+            CREATE TABLE skill_scan_results (
+                batch_id TEXT PRIMARY KEY,
+                result_json TEXT
+            );
+            INSERT INTO skill_scan_results (batch_id, result_json)
+            VALUES (
+                'batch-1',
+                '{\"teams\":[{\"categories\":[\"feishu\",\"operations\"]}]}'
+            );",
+        )?;
+
+        Database::apply_schema_migrations_on_conn(&conn)?;
+
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        let categories: String = conn.query_row(
+            "SELECT categories_json FROM skill_expert_teams WHERE id = 'team-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(categories, "[\"office-suite\",\"operations\"]");
+        let result_json: String = conn.query_row(
+            "SELECT result_json FROM skill_scan_results WHERE batch_id = 'batch-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            result_json,
+            "{\"teams\":[{\"categories\":[\"office-suite\",\"operations\"]}]}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_v20_to_v21_separates_classification_and_adds_governance_tables(
+    ) -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        Database::set_user_version(&conn, 20)?;
+        conn.execute_batch(
+            "CREATE TABLE skill_expert_teams (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                categories_json TEXT NOT NULL DEFAULT '[]',
+                kind TEXT NOT NULL,
+                upstream_key TEXT,
+                projection_directory TEXT,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE skill_expert_team_members (
+                team_id TEXT NOT NULL,
+                skill_directory TEXT NOT NULL,
+                skill_name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                source_key TEXT,
+                source_owner TEXT,
+                source_repo TEXT,
+                source_branch TEXT,
+                source_skill_path TEXT,
+                instruction_path TEXT,
+                sort_index INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (team_id, skill_directory)
+            );
+            INSERT INTO skill_expert_teams
+                (id, name, description, categories_json, kind, status, created_at, updated_at)
+            VALUES (
+                'team-1',
+                'Feishu Experts',
+                'Office collaboration capabilities',
+                '[\"office-suite\",\"operations\"]',
+                'virtual',
+                'active',
+                10,
+                20
+            );
+            INSERT INTO skill_expert_team_members
+                (team_id, skill_directory, skill_name, description, sort_index)
+            VALUES ('team-1', 'docs', 'Docs', 'Document editing', 0);",
+        )?;
+
+        Database::apply_schema_migrations_on_conn(&conn)?;
+
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        for table in [
+            "skill_classifications",
+            "skill_summary_cache",
+            "skill_expert_team_revisions",
+            "skill_update_policies",
+        ] {
+            assert!(Database::table_exists(&conn, table)?, "missing {table}");
+        }
+        assert!(Database::has_column(
+            &conn,
+            "skill_expert_team_members",
+            "capabilities_json"
+        )?);
+        let classification: (Option<String>, String, String, String, Option<i64>) = conn
+            .query_row(
+                "SELECT primary_category, secondary_categories_json, status, source, classified_at
+                 FROM skill_classifications
+                 WHERE entity_kind = 'expert_team' AND entity_id = 'team-1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+        assert_eq!(
+            classification,
+            (
+                Some("office-suite".to_string()),
+                "[\"operations\"]".to_string(),
+                "classified".to_string(),
+                "rule".to_string(),
+                Some(20),
+            )
+        );
         Ok(())
     }
 }

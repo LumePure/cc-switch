@@ -623,54 +623,56 @@ pub fn run() {
             // 按表独立判断的导入逻辑（各类数据独立检查，互不影响）
             // ============================================================
 
-            // 1. 初始化默认 Skills 仓库（已有内置检查：表非空则跳过）
-            match app_state.db.init_default_skill_repos() {
-                Ok(count) if count > 0 => {
-                    log::info!("✓ Initialized {count} default skill repositories");
+            if !crate::settings::get_skills_external_management() {
+                // 1. 初始化默认 Skills 仓库（已有内置检查：表非空则跳过）
+                match app_state.db.init_default_skill_repos() {
+                    Ok(count) if count > 0 => {
+                        log::info!("✓ Initialized {count} default skill repositories");
+                    }
+                    Ok(_) => {} // 表非空，静默跳过
+                    Err(e) => log::warn!("✗ Failed to initialize default skill repos: {e}"),
                 }
-                Ok(_) => {} // 表非空，静默跳过
-                Err(e) => log::warn!("✗ Failed to initialize default skill repos: {e}"),
-            }
 
-            // 1.1. Skills 统一管理迁移：当数据库迁移到 v3 结构后，自动从各应用目录导入到 SSOT
-            // 触发条件由 schema 迁移设置 settings.skills_ssot_migration_pending = true 控制。
-            match app_state.db.get_setting("skills_ssot_migration_pending") {
-                Ok(Some(flag)) if flag == "true" || flag == "1" => {
-                    // 安全保护：如果用户已经有 v3 结构的 Skills 数据，就不要自动清空重建。
-                    let has_existing = app_state
-                        .db
-                        .get_all_installed_skills()
-                        .map(|skills| !skills.is_empty())
-                        .unwrap_or(false);
-
-                    if has_existing {
-                        log::info!(
-                            "Detected skills_ssot_migration_pending but skills table not empty; skipping auto import."
-                        );
-                        let _ = app_state
+                // 1.1. Skills 统一管理迁移：当数据库迁移到 v3 结构后，自动从各应用目录导入到 SSOT
+                // 触发条件由 schema 迁移设置 settings.skills_ssot_migration_pending = true 控制。
+                match app_state.db.get_setting("skills_ssot_migration_pending") {
+                    Ok(Some(flag)) if flag == "true" || flag == "1" => {
+                        // 安全保护：如果用户已经有 v3 结构的 Skills 数据，就不要自动清空重建。
+                        let has_existing = app_state
                             .db
-                            .set_setting("skills_ssot_migration_pending", "false");
-                    } else {
-                        match crate::services::skill::migrate_skills_to_ssot(&app_state.db) {
-                            Ok(count) => {
-                                log::info!("✓ Auto imported {count} skill(s) into SSOT");
-                                if count > 0 {
-                                    crate::init_status::set_skills_migration_result(count);
+                            .get_all_installed_skills()
+                            .map(|skills| !skills.is_empty())
+                            .unwrap_or(false);
+
+                        if has_existing {
+                            log::info!(
+                                "Detected skills_ssot_migration_pending but skills table not empty; skipping auto import."
+                            );
+                            let _ = app_state
+                                .db
+                                .set_setting("skills_ssot_migration_pending", "false");
+                        } else {
+                            match crate::services::skill::migrate_skills_to_ssot(&app_state.db) {
+                                Ok(count) => {
+                                    log::info!("✓ Auto imported {count} skill(s) into SSOT");
+                                    if count > 0 {
+                                        crate::init_status::set_skills_migration_result(count);
+                                    }
+                                    let _ = app_state
+                                        .db
+                                        .set_setting("skills_ssot_migration_pending", "false");
                                 }
-                                let _ = app_state
-                                    .db
-                                    .set_setting("skills_ssot_migration_pending", "false");
-                            }
-                            Err(e) => {
-                                log::warn!("✗ Failed to auto import legacy skills to SSOT: {e}");
-                                crate::init_status::set_skills_migration_error(e.to_string());
-                                // 保留 pending 标志，方便下次启动重试
+                                Err(e) => {
+                                    log::warn!("✗ Failed to auto import legacy skills to SSOT: {e}");
+                                    crate::init_status::set_skills_migration_error(e.to_string());
+                                    // 保留 pending 标志，方便下次启动重试
+                                }
                             }
                         }
                     }
+                    Ok(_) => {} // 未开启迁移标志，静默跳过
+                    Err(e) => log::warn!("✗ Failed to read skills migration flag: {e}"),
                 }
-                Ok(_) => {} // 未开启迁移标志，静默跳过
-                Err(e) => log::warn!("✗ Failed to read skills migration flag: {e}"),
             }
 
             // 1.5. 自动导入 live 配置 + seed 官方预设供应商（Claude / Codex / Gemini）
@@ -1086,8 +1088,11 @@ pub fn run() {
                 app_state.db.clone(),
                 app.handle().clone(),
             );
+            let skill_watcher_db = app_state.db.clone();
             // 将同一个实例注入到全局状态，避免重复创建导致的不一致
             app.manage(app_state);
+
+            crate::services::skill_watcher::start(skill_watcher_db, app.handle().clone());
 
             // 初始化 SkillService
             let skill_service = SkillService::new();
@@ -1475,6 +1480,30 @@ pub fn run() {
             commands::update_skill,
             commands::migrate_skill_storage,
             commands::search_skills_sh,
+            commands::get_pending_skill_change_batches,
+            commands::dismiss_skill_change_batch,
+            commands::get_skill_scan_config,
+            commands::save_skill_scan_config,
+            commands::list_skill_scan_provider_options,
+            commands::preview_skill_change_scan,
+            commands::scan_skill_change_batch,
+            commands::get_skill_scan_review,
+            commands::get_skill_category_definitions,
+            commands::get_skill_classifications,
+            commands::save_skill_classification,
+            commands::classify_skill_entities,
+            commands::get_skill_update_policy,
+            commands::save_skill_update_policy,
+            commands::get_skill_expert_teams,
+            commands::apply_skill_expert_teams,
+            commands::get_skill_expert_member_candidates,
+            commands::update_skill_expert_team,
+            commands::merge_skill_expert_teams,
+            commands::split_skill_expert_team,
+            commands::archive_skill_expert_team,
+            commands::get_skill_expert_team_revisions,
+            commands::restore_skill_expert_team_revision,
+            commands::rebuild_skill_expert_team,
             // Skill management (legacy API compatibility)
             commands::get_skills,
             commands::get_skills_for_app,

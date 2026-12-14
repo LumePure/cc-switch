@@ -109,6 +109,7 @@ export function useSettingsForm(): UseSettingsFormResult {
 
     const normalized: SettingsFormState = {
       ...data,
+      skillsExternalManagement: data.skillsExternalManagement ?? false,
       showInTray: data.showInTray ?? true,
       minimizeToTrayOnClose: data.minimizeToTrayOnClose ?? true,
       useAppWindowControls: data.useAppWindowControls ?? false,
@@ -140,6 +141,7 @@ export function useSettingsForm(): UseSettingsFormResult {
           prev ??
           ({
             showInTray: true,
+            skillsExternalManagement: false,
             minimizeToTrayOnClose: true,
             useAppWindowControls: false,
             enableClaudePluginIntegration: false,
@@ -176,6 +178,7 @@ export function useSettingsForm(): UseSettingsFormResult {
 
       const normalized: SettingsFormState = {
         ...serverData,
+        skillsExternalManagement: serverData.skillsExternalManagement ?? false,
         showInTray: serverData.showInTray ?? true,
         minimizeToTrayOnClose: serverData.minimizeToTrayOnClose ?? true,
         useAppWindowControls: serverData.useAppWindowControls ?? false,

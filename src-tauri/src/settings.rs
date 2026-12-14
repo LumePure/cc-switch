@@ -453,6 +453,9 @@ pub struct AppSettings {
     /// Skill 同步方式：auto（默认，优先 symlink）、symlink、copy
     #[serde(default)]
     pub skill_sync_method: SyncMethod,
+    /// Skills are owned by an external tool; this device-local flag is never cloud-synced.
+    #[serde(default)]
+    pub skills_external_management: bool,
     /// Skill 存储位置：cc_switch（默认）或 unified（~/.agents/skills/）
     #[serde(default)]
     pub skill_storage_location: SkillStorageLocation,
@@ -542,6 +545,7 @@ impl Default for AppSettings {
             current_provider_openclaw: None,
             current_provider_hermes: None,
             skill_sync_method: SyncMethod::default(),
+            skills_external_management: false,
             skill_storage_location: SkillStorageLocation::default(),
             webdav_sync: None,
             s3_sync: None,
@@ -746,13 +750,17 @@ pub fn get_settings_for_frontend() -> AppSettings {
 }
 
 pub fn update_settings(mut new_settings: AppSettings) -> Result<(), AppError> {
+    // The same lock protects Skills writers, so returning from a mode switch means
+    // every earlier write has completed and no new internal write can begin.
+    let _skills_guard = crate::services::skill::skill_state_write_guard();
     new_settings.normalize_paths();
-    save_settings_file(&new_settings)?;
-
     let mut guard = settings_store().write().unwrap_or_else(|e| {
         log::warn!("设置锁已毒化，使用恢复值: {e}");
         e.into_inner()
     });
+    // Serialize the durable write with mutate_settings. Writing before taking
+    // this lock lets a concurrent mutation persist a stale ownership flag.
+    save_settings_file(&new_settings)?;
     *guard = new_settings;
     Ok(())
 }
@@ -868,6 +876,7 @@ pub fn clear_codex_unify_migrate_existing() -> Result<(), AppError> {
 /// 从文件重新加载设置到内存缓存
 /// 用于导入配置等场景，确保内存缓存与文件同步
 pub fn reload_settings() -> Result<(), AppError> {
+    let _skills_guard = crate::services::skill::skill_state_write_guard();
     let fresh_settings = AppSettings::load_from_file();
     let mut guard = settings_store().write().unwrap_or_else(|e| {
         log::warn!("设置锁已毒化，使用恢复值: {e}");
@@ -1029,6 +1038,10 @@ pub fn get_effective_current_provider(
 // ===== Skill 同步方式管理函数 =====
 
 /// 获取 Skill 同步方式配置
+pub fn get_skills_external_management() -> bool {
+    get_settings().skills_external_management
+}
+
 pub fn get_skill_sync_method() -> SyncMethod {
     settings_store()
         .read()

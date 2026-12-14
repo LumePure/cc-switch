@@ -44,6 +44,24 @@ export const handlers = [
   http.post(`${TAURI_ENDPOINT}/get_skills_migration_result`, () =>
     success(null),
   ),
+  http.post(`${TAURI_ENDPOINT}/get_installed_skills`, () => success([])),
+  http.post(`${TAURI_ENDPOINT}/get_pending_skill_change_batches`, () =>
+    success([]),
+  ),
+  http.post(`${TAURI_ENDPOINT}/dismiss_skill_change_batch`, () =>
+    success(null),
+  ),
+  http.post(`${TAURI_ENDPOINT}/get_skill_scan_config`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/get_skill_scan_review`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/list_skill_scan_provider_options`, () =>
+    success([]),
+  ),
+  http.post(`${TAURI_ENDPOINT}/save_skill_scan_config`, async ({ request }) => {
+    const { config } = await withJson<{ config: Record<string, unknown> }>(
+      request,
+    );
+    return success({ ...config, updatedAt: 100 });
+  }),
   http.post(`${TAURI_ENDPOINT}/list_profiles`, () => success([])),
   http.post(`${TAURI_ENDPOINT}/get_providers`, async ({ request }) => {
     const { app } = await withJson<{ app: AppId }>(request);

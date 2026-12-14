@@ -138,6 +138,43 @@ impl Database {
         Ok(())
     }
 
+    /// 仅更新已存在 Skill 的元数据，不修改应用启用状态，也不插入新记录。
+    ///
+    /// `installed_at` 作为 generation 条件，避免网络更新任务在卸载后又覆盖
+    /// 同 ID 的重新安装记录。
+    pub fn update_skill_metadata(&self, skill: &InstalledSkill) -> Result<bool, AppError> {
+        let conn = lock_conn!(self.conn);
+        let affected = conn
+            .execute(
+                "UPDATE skills
+                 SET name = ?1,
+                     description = ?2,
+                     directory = ?3,
+                     repo_owner = ?4,
+                     repo_name = ?5,
+                     repo_branch = ?6,
+                     readme_url = ?7,
+                     content_hash = ?8,
+                     updated_at = ?9
+                 WHERE id = ?10 AND installed_at = ?11",
+                params![
+                    skill.name,
+                    skill.description,
+                    skill.directory,
+                    skill.repo_owner,
+                    skill.repo_name,
+                    skill.repo_branch,
+                    skill.readme_url,
+                    skill.content_hash,
+                    skill.updated_at,
+                    skill.id,
+                    skill.installed_at,
+                ],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
     /// 删除 Skill
     pub fn delete_skill(&self, id: &str) -> Result<bool, AppError> {
         let conn = lock_conn!(self.conn);
@@ -260,5 +297,91 @@ impl Database {
 
         self.set_setting(INITIALIZED_KEY, "true")?;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_config::AppType;
+
+    fn fixture(id: &str, name: &str, apps: SkillApps) -> InstalledSkill {
+        InstalledSkill {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: Some(format!("{name} description")),
+            directory: format!("{name}-directory"),
+            repo_owner: Some("owner".to_string()),
+            repo_name: Some("repo".to_string()),
+            repo_branch: Some("main".to_string()),
+            readme_url: Some(format!("https://example.com/{name}")),
+            apps,
+            installed_at: 1,
+            content_hash: Some(format!("{name}-hash")),
+            updated_at: 2,
+        }
+    }
+
+    #[test]
+    fn update_skill_metadata_preserves_apps_and_updates_existing_row() {
+        let db = Database::memory().expect("memory db");
+        let installed_apps = SkillApps::only(&AppType::Codex);
+        let original = fixture("owner/repo:skill", "original", installed_apps.clone());
+        db.save_skill(&original).expect("seed skill");
+
+        let mut candidate = fixture(&original.id, "updated", SkillApps::only(&AppType::Claude));
+        candidate.repo_branch = Some("next".to_string());
+        candidate.updated_at = 42;
+
+        assert!(db
+            .update_skill_metadata(&candidate)
+            .expect("update metadata"));
+        let stored = db
+            .get_installed_skill(&original.id)
+            .expect("query skill")
+            .expect("skill remains installed");
+        assert_eq!(stored.name, candidate.name);
+        assert_eq!(stored.repo_branch, candidate.repo_branch);
+        assert_eq!(stored.content_hash, candidate.content_hash);
+        assert_eq!(stored.updated_at, candidate.updated_at);
+        assert_eq!(stored.apps, installed_apps);
+    }
+
+    #[test]
+    fn update_skill_metadata_does_not_insert_missing_or_reinstalled_generation() {
+        let db = Database::memory().expect("memory db");
+        let stale = fixture(
+            "owner/repo:skill",
+            "stale",
+            SkillApps::only(&AppType::Claude),
+        );
+        let mut reinstalled = stale.clone();
+        reinstalled.name = "reinstalled".to_string();
+        reinstalled.installed_at = 2;
+        reinstalled.apps = SkillApps::only(&AppType::Gemini);
+        db.save_skill(&reinstalled).expect("seed reinstalled row");
+
+        assert!(!db
+            .update_skill_metadata(&stale)
+            .expect("stale generation is rejected"));
+        let stored = db
+            .get_installed_skill(&reinstalled.id)
+            .expect("query skill")
+            .expect("reinstalled row remains");
+        assert_eq!(stored.name, "reinstalled");
+        assert_eq!(stored.apps, reinstalled.apps);
+
+        let missing = fixture(
+            "owner/repo:missing",
+            "missing",
+            SkillApps::only(&AppType::Claude),
+        );
+        assert!(!db
+            .update_skill_metadata(&missing)
+            .expect("missing update is a no-op"));
+        assert!(db
+            .get_installed_skill(&missing.id)
+            .expect("query missing skill")
+            .is_none());
     }
 }
